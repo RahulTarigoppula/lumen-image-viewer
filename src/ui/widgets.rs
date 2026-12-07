@@ -39,6 +39,29 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str, selected: bool) -> Respon
     icon_button_sized(ui, icon, tip, selected, 30.0, 17.0)
 }
 
+/// The name a screen reader says for a button with tooltip `tip`: the text
+/// before the shortcut or details in brackets ("Rotate left (Ctrl+L)" says
+/// "Rotate left").
+pub fn accessible_name(tip: &str) -> &str {
+    let name = tip.split_once(" (").map_or(tip, |(a, _)| a).trim();
+    if name.is_empty() {
+        tip.trim()
+    } else {
+        name
+    }
+}
+
+/// Names a painted button for screen readers; `selected` (a toggle that is on) is said too.
+fn button_info(resp: &Response, enabled: bool, name: &str, selected: bool) {
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, enabled, name);
+        if selected {
+            info.selected = Some(true);
+        }
+        info
+    });
+}
+
 pub fn icon_button_sized(ui: &mut Ui, icon: &str, tip: &str, selected: bool, size: f32, font: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let vis = ui.visuals();
@@ -66,6 +89,7 @@ pub fn icon_button_sized(ui: &mut Ui, icon: &str, tip: &str, selected: bool, siz
             ui.painter().rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, vis.text_color()), StrokeKind::Inside);
         }
     }
+    button_info(&resp, ui.is_enabled(), accessible_name(tip), selected);
     if !tip.is_empty() {
         resp.on_hover_text(tip)
     } else {
@@ -109,6 +133,7 @@ pub fn labeled_icon_button(ui: &mut Ui, icon: &str, label: &str, tip: &str, sele
             painter.rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, vis.text_color()), StrokeKind::Inside);
         }
     }
+    button_info(&resp, ui.is_enabled(), if label.trim().is_empty() { accessible_name(tip) } else { label }, selected);
     if !tip.is_empty() {
         resp.on_hover_text(tip)
     } else {
@@ -1650,6 +1675,54 @@ pub fn show_confirm_with(ctx: &egui::Context, title: &str, body: &str, confirm: 
     result
 }
 
+// ====================================================================== screen readers
+
+fn list_focus_key() -> Id {
+    Id::new("lumen-list-focus")
+}
+
+/// While a screen reader is connected, give the keyboard focus to `resp`, the
+/// focused item of a list drawn by hand (the browser grid), so the reader
+/// says it as the list's own keys move through it. Only when no other widget
+/// has the focus or the list had it: a text field or a button reached with
+/// Tab keeps it. egui does not move this focus with the arrow keys or Tab;
+/// the list handles them, and [`wants_keyboard`] ignores it.
+pub fn list_focus(ui: &Ui, resp: &Response) {
+    let ctx = ui.ctx();
+    // Only widgets that report their info have a node, and only while AccessKit is on.
+    if !ctx.has_accesskit_node(resp.id) {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let focused = ctx.memory(|m| m.focused());
+    let ours = match focused {
+        None => true,
+        Some(f) => is_list_focus(ctx, f),
+    };
+    if ours {
+        let id = resp.id;
+        ctx.memory_mut(|m| {
+            m.request_focus(id);
+            m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false });
+        });
+        ctx.data_mut(|d| d.insert_temp(list_focus_key(), (id, pass)));
+    }
+}
+
+/// `id` is the list item [`list_focus`] focused this pass or the last one.
+fn is_list_focus(ctx: &egui::Context, id: Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(Id, u64)>(list_focus_key())).is_some_and(|(f, n)| f == id && n + 1 >= pass)
+}
+
+/// A widget that takes keys has the keyboard focus (a text field, a button
+/// reached with Tab), so shortcuts should wait. `egui_wants_keyboard_input`,
+/// except for a list item that only holds the focus for a screen reader
+/// ([`list_focus`]).
+pub fn wants_keyboard(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|f| !is_list_focus(ctx, f))
+}
+
 // ====================================================================== zoom navigator
 
 /// Largest size of the zoom navigator's overview (points).
@@ -1794,6 +1867,15 @@ pub fn navigator(ui: &mut Ui, id: Id, rect: Rect, tex: egui::TextureId, shown: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessible_names_drop_the_shortcut() {
+        assert_eq!(accessible_name("Rotate left (Ctrl+L)"), "Rotate left");
+        assert_eq!(accessible_name("Back to the browser  (Esc)"), "Back to the browser");
+        assert_eq!(accessible_name("Filmstrip: thumbnails of the folder"), "Filmstrip: thumbnails of the folder");
+        assert_eq!(accessible_name("(F1)"), "(F1)");
+        assert_eq!(accessible_name(""), "");
+    }
 
     #[test]
     fn shortcut_splitting() {

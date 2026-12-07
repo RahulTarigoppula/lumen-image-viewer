@@ -548,7 +548,8 @@ impl App {
             app.core.toasts.info(msg);
         }
         crate::devhook::mark("renames");
-        app.viewer.show_info = app.core.settings.info_panel_on_start;
+        let panels = app.core.settings.start_panels();
+        (app.viewer.show_info, app.viewer.show_filmstrip, app.viewer.show_histogram) = (panels.info, panels.filmstrip, panels.histogram);
         match initial {
             Some(p) if p.is_file() => app.open_file(&p),
             Some(p) if p.is_dir() => app.navigate(p),
@@ -2715,7 +2716,7 @@ impl App {
     /// eframe's clipboard shortcuts are off (so Ctrl+C / V / X reach the keymap);
     /// give text boxes their copy / cut / paste events back.
     fn clipboard_keys(&mut self, ctx: &egui::Context) {
-        if !ctx.egui_wants_keyboard_input() {
+        if !crate::ui::widgets::wants_keyboard(ctx) {
             return;
         }
         ctx.input_mut(|i| {
@@ -2887,7 +2888,7 @@ impl App {
         // egui drops the keyboard focus on Esc before this frame's widgets run:
         // Esc that only leaves a text field does nothing else.
         let left_field = self.was_editing && ctx.input(|i| i.key_pressed(Key::Escape));
-        let typing = ctx.egui_wants_keyboard_input() || left_field;
+        let typing = crate::ui::widgets::wants_keyboard(ctx) || left_field;
         // Esc closes the most recently opened floating window first.
         if !typing {
             if let Some(&w) = self.window_stack.last() {
@@ -4013,6 +4014,9 @@ impl eframe::App for App {
         if let Some(cpu) = frame.info().cpu_usage {
             crate::devhook::prof_ms("frame_cpu", cpu as f64 * 1000.0);
         }
+        if self.startup_frames == 0 {
+            self.restore_window_pos(&ctx);
+        }
         if self.startup_frames < 2 {
             self.startup_frames += 1;
             // The second frame starts once the first one has been painted and presented.
@@ -4560,6 +4564,7 @@ impl App {
     /// for a check interval, so a slider drag is one write), so a crash or
     /// a killed process does not lose what was set.
     fn autosave_settings(&mut self) {
+        self.note_window_state();
         let Ok(now) = serde_json::to_string(&self.core.settings) else { return };
         if self.settings_saved.is_empty() {
             // First check: this is what was loaded.
@@ -4571,6 +4576,43 @@ impl App {
         self.settings_seen = now;
     }
 
+    /// Move the window to where it was last closed (`main` kept the position
+    /// only if it is on a connected monitor), then maximize it there.
+    fn restore_window_pos(&self, ctx: &egui::Context) {
+        let Some([x, y]) = self.core.settings.window_pos else { return };
+        let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0) * ctx.zoom_factor();
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x as f32 / ppp, y as f32 / ppp)));
+        if self.core.settings.window_maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+    }
+
+    /// Note the viewer's panels and the window's place (saved with the
+    /// settings, and on exit).
+    fn note_window_state(&mut self) {
+        let s = &mut self.core.settings;
+        if s.remember_viewer_panels {
+            let v = &self.viewer;
+            let now = crate::settings::ViewerPanels { info: v.show_info, filmstrip: v.show_filmstrip, histogram: v.show_histogram };
+            if s.viewer_panels != Some(now) {
+                s.viewer_panels = Some(now);
+            }
+        }
+        let (maximized, full, minimized, outer, native) =
+            self.core.ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false), i.viewport().minimized.unwrap_or(false), i.viewport().outer_rect, i.viewport().native_pixels_per_point));
+        // Full screen keeps the place it had before; minimized has none.
+        let (Some(r), Some(native)) = (outer, native) else { return };
+        if full || minimized || self.startup_frames < 2 {
+            return;
+        }
+        let ppp = native * self.core.ctx.zoom_factor();
+        let px = |p: egui::Pos2| [(p.x * ppp).round() as i32, (p.y * ppp).round() as i32];
+        let pos = if maximized { crate::winpos::for_maximized(s.window_pos, px(r.center()), &crate::winpos::monitors()) } else { Some(px(r.min)) };
+        if pos.is_some() && s.window_pos != pos {
+            s.window_pos = pos;
+        }
+    }
+
     fn persist(&mut self) {
         let (maximized, full, inner) = self.core.ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false), i.viewport().inner_rect));
         self.core.settings.window_maximized = maximized;
@@ -4579,6 +4621,7 @@ impl App {
                 self.core.settings.window_size = Some([r.width().round(), r.height().round()]);
             }
         }
+        self.note_window_state();
         // On exit: written on this thread, after any background save, so nothing is lost.
         self.core.settings.save_now();
         self.core.tags.save_if_dirty();

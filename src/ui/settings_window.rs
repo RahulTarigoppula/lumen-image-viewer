@@ -753,7 +753,13 @@ fn viewer(ui: &mut Ui, p: &Palette, s: &mut Settings) -> bool {
             })
             .inner
         });
-        changed |= toggle_row(ui, p, "Open the info panel on start", "File details, camera settings and the histogram beside the image (I). A window narrower than 700 points hides it until it grows.", &mut s.info_panel_on_start);
+        changed |= toggle_row(
+            ui,
+            p,
+            "Remember viewer panels",
+            "Open the info panel (I), filmstrip (F) and histogram (Ctrl+H) as they were when Lumen was closed. Off: they start closed. A window narrower than 700 points hides the info panel until it grows.",
+            &mut s.remember_viewer_panels,
+        );
         changed |= row(ui, p, "Edge panels", "Rest the mouse at a screen edge: edit tools on the left, file info on the right, thumbnails at the top.", |ui| {
             let mut m = s.edge_panels();
             let c = segmented_tips(
@@ -1581,6 +1587,8 @@ fn reset_settings(s: &mut Settings) {
     fresh.copy_move_targets = std::mem::take(&mut s.copy_move_targets);
     fresh.window_maximized = s.window_maximized;
     fresh.window_size = s.window_size;
+    fresh.window_pos = s.window_pos;
+    fresh.recent_projects = std::mem::take(&mut s.recent_projects);
     fresh.first_run_done = s.first_run_done;
     *s = fresh;
 }

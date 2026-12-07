@@ -1021,7 +1021,7 @@ impl Browser {
             self.tree.focused = true;
         }
         let ctx = ui.ctx().clone();
-        let shown = self.tree_focused() && !ctx.egui_wants_keyboard_input();
+        let shown = self.tree_focused() && !widgets::wants_keyboard(&ctx);
         let keys = shown && !self.suppress_keys && !egui::Popup::is_any_open(&ctx);
         let tree_action = self.tree.ui(&mut tree_ui, &self.folder.clone(), &favs, &p, shown, keys);
         self.drop_zones.append(&mut self.tree.drop_zones);
@@ -1286,6 +1286,10 @@ impl Browser {
                         let (rect, resp) = ui.allocate_exact_size(cell, Sense::click_and_drag());
                         let selected = self.selected.contains(&entry.path);
                         let focused = self.focus == Some(i);
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, cell_label(entry, (!entry.is_folder()).then(|| core.tags.get(&entry.path)))));
+                        if focused && !self.tree_focused() {
+                            widgets::list_focus(ui, &resp);
+                        }
                         self.paint_cell(ui, core, entry, rect, ts, pad, captions, selected, focused, sole, resp.hovered() && pointer_here, self.is_cut(&entry.path), &p);
                         let mut drop_here = entry.is_folder() && resp.dnd_hover_payload::<DragFiles>().is_some();
                         if let (Some(h), true) = (&os, entry.is_folder()) {
@@ -2057,7 +2061,7 @@ impl Browser {
 
     fn keyboard(&mut self, ui: &mut Ui, _core: &mut Core, ev: &mut Vec<BrowserEvent>) {
         // The folder tree (F6) or a text field has the keyboard.
-        if self.suppress_keys || ui.ctx().egui_wants_keyboard_input() || self.items.is_empty() || self.tree_focused() {
+        if self.suppress_keys || widgets::wants_keyboard(ui.ctx()) || self.items.is_empty() || self.tree_focused() {
             return;
         }
         let cols = self.current_cols(ui, _core);
@@ -2267,6 +2271,29 @@ fn count_text(files: usize, folders: usize, total_files: usize, filtered: bool) 
 
 /// True when a mouse button went down inside `rect` this frame, on `ui`'s own
 /// layer (not on a window or menu above it).
+/// What a screen reader says for a grid cell: "IMG_0012.jpg, 3 stars,
+/// flagged, Red label", or "Holiday, folder".
+fn cell_label(entry: &Entry, tag: Option<crate::tags::Tag>) -> String {
+    let mut s = entry.name.clone();
+    if entry.is_folder() {
+        s += ", folder";
+    }
+    if let Some(t) = tag {
+        match t.rating {
+            0 => {}
+            1 => s += ", 1 star",
+            n => s += &format!(", {n} stars"),
+        }
+        if t.flagged {
+            s += ", flagged";
+        }
+        if let Some(l) = crate::tags::LABEL_NAMES.get(t.label as usize).filter(|_| t.label > 0) {
+            s += &format!(", {l} label");
+        }
+    }
+    s
+}
+
 fn pressed_in(ui: &Ui, rect: Rect) -> bool {
     ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| rect.contains(p))) && super::pointer_on_layer(ui)
 }
@@ -2337,6 +2364,17 @@ mod selection_tests {
 
     fn reference(entries: &[Entry], selected: &HashSet<PathBuf>) -> (usize, u64) {
         entries.iter().filter(|e| selected.contains(&e.path)).fold((0usize, 0u64), |(n, b), e| (n + 1, b + e.size))
+    }
+
+    #[test]
+    fn cell_labels_for_screen_readers() {
+        let e = entries(1);
+        assert_eq!(cell_label(&e[0], None), "IMG_00000.jpg");
+        assert_eq!(cell_label(&e[0], Some(crate::tags::Tag::default())), "IMG_00000.jpg");
+        assert_eq!(cell_label(&e[0], Some(crate::tags::Tag { rating: 3, flagged: true, label: 1 })), "IMG_00000.jpg, 3 stars, flagged, Red label");
+        assert_eq!(cell_label(&e[0], Some(crate::tags::Tag { rating: 1, flagged: false, label: 0 })), "IMG_00000.jpg, 1 star");
+        let folder = Entry { name: "Holiday".into(), ext: String::new(), path: PathBuf::from(r"C:\Holiday"), kind: EntryKind::Folder, size: 0, modified: None, created: None, hidden: false };
+        assert_eq!(cell_label(&folder, None), "Holiday, folder");
     }
 
     #[test]
