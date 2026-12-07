@@ -2,6 +2,7 @@
 //! ready" values such as histograms and EXIF panels.
 
 use crossbeam_channel::Receiver;
+use parking_lot::{Condvar, Mutex};
 
 /// Run the calling worker thread just below normal priority, so decoding and
 /// thumbnail work never delays a frame of the UI thread (scrolling, zooming
@@ -12,6 +13,72 @@ pub fn background_priority() {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         // SAFETY: changes only the calling thread's priority.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+}
+
+/// Run the calling worker thread at normal priority (the decode of the image
+/// on screen), or back below normal when `on` is false.
+pub fn foreground_priority(on: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+        let p = if on { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+        // SAFETY: changes only the calling thread's priority.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), p) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// Decodes of the image on screen running now. Thumbnail workers wait while
+/// there are any, so the picture the user is looking at gets the cores.
+pub static FOREGROUND: Foreground = Foreground::new();
+
+pub struct Foreground {
+    busy: Mutex<usize>,
+    cv: Condvar,
+}
+
+/// Holds one foreground decode open; dropping it ends it.
+pub struct ForegroundGuard<'a>(&'a Foreground);
+
+impl Foreground {
+    pub const fn new() -> Self {
+        Foreground { busy: Mutex::new(0), cv: Condvar::new() }
+    }
+
+    /// Mark a foreground decode as running until the guard is dropped.
+    pub fn enter(&self) -> ForegroundGuard<'_> {
+        *self.busy.lock() += 1;
+        ForegroundGuard(self)
+    }
+
+    /// Wait until no foreground decode runs (at most a few seconds, so a
+    /// decode that takes very long does not stop thumbnails for good).
+    pub fn wait_idle(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut busy = self.busy.lock();
+        while *busy > 0 {
+            if self.cv.wait_until(&mut busy, deadline).timed_out() {
+                return;
+            }
+        }
+    }
+}
+
+impl Default for Foreground {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock();
+        *busy = busy.saturating_sub(1);
+        if *busy == 0 {
+            self.0.cv.notify_all();
+        }
     }
 }
 
@@ -97,6 +164,28 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn thumbnail_workers_wait_for_the_foreground_decode() {
+        let fg = Arc::new(Foreground::new());
+        fg.wait_idle(); // nothing running: returns at once
+        let guard = fg.enter();
+        let second = fg.enter();
+        drop(second);
+        let done = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let (fg, done) = (fg.clone(), done.clone());
+            std::thread::spawn(move || {
+                fg.wait_idle();
+                done.store(1, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(done.load(Ordering::SeqCst), 0, "waits while a decode runs");
+        drop(guard);
+        waiter.join().unwrap();
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn a_panicking_job_gives_no_value_and_runs_once() {

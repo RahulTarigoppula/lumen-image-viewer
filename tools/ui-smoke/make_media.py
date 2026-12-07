@@ -17,6 +17,7 @@ Layout (like a camera test project):
     HDR/pixel_hdrplus.jpg                          ISO 21496-1 gain map, Google HDR+ maker note and XMP
     Brand/acme_logo.png                            a wide logo with transparency (report branding)
     LongNames/                                     files and a folder with names too long for a caption
+    Many/many_001.jpg ... many_120.jpg             several screens of small numbered pictures
     Video/clip_DeviceX.mp4, clip_DeviceY.mp4       only when an ffmpeg binary is found
 
 Needs Pillow and numpy. Videos use `ffmpeg` from PATH, or the binary shipped
@@ -528,6 +529,19 @@ def make_long_names(out):
         shutil.copyfile(src, os.path.join(d, name))
 
 
+def make_many(out):
+    """Several screens of small numbered pictures (thumbnails fill in reading order and ahead of scrolling)."""
+    d = os.path.join(out, "Many")
+    os.makedirs(d, exist_ok=True)
+    f = font(120)
+    for i in range(120):
+        hue = (i * 37) % 360
+        top = tuple(int(127 + 100 * math.cos(math.radians(hue + k * 120))) for k in range(3))
+        img = gradient(640, 480, top, (30, 30, 40))
+        ImageDraw.Draw(img).text((320, 240), f"{i + 1:03d}", font=f, fill=(255, 255, 255), anchor="mm")
+        img.save(os.path.join(d, f"many_{i + 1:03d}.jpg"), quality=85)
+
+
 def find_ffmpeg():
     exe = shutil.which("ffmpeg")
     if exe:
@@ -581,6 +595,7 @@ def main():
     make_hdr(out)
     make_brand(out)
     make_long_names(out)
+    make_many(out)
     videos = False if "--no-video" in sys.argv else make_videos(out)
     count = sum(len(f) for _, _, f in os.walk(out))
     print(f"make_media: {count} files in {out} (videos: {'yes' if videos else 'no'})")

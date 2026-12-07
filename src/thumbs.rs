@@ -56,10 +56,10 @@ pub enum Thumb<'a> {
 
 struct Job {
     key: ThumbKey,
-    /// Request sequence number (higher = asked for more recently). Shared
-    /// with the service's `pending` entry so a re-request bumps it without
-    /// searching the queue or taking its lock.
-    seq: Arc<AtomicU64>,
+    /// Request priority ([`priority`]: higher = asked for in a later frame, or
+    /// earlier in the same frame). Shared with the service's `pending` entry so a
+    /// re-request bumps it without searching the queue or taking its lock.
+    prio: Arc<AtomicU64>,
     /// Request generation: a result whose generation is no longer the pending
     /// one (the path was forgotten meanwhile) is dropped.
     gen: u64,
@@ -69,8 +69,9 @@ struct Shared {
     jobs: Mutex<Vec<Job>>,
     cv: Condvar,
     disk_cache: AtomicBool,
-    /// Requests older than this sequence number are stale (scrolled away).
-    min_seq: AtomicU64,
+    /// Requests with a lower priority were last asked for more than
+    /// [`STALE_FRAMES`] frames ago: stale (scrolled away, or the view closed).
+    min_prio: AtomicU64,
 }
 
 /// Pixels ready for upload (converted on the worker) and the source size.
@@ -78,7 +79,26 @@ type ThumbResult = (ThumbKey, u64, Result<(egui::ColorImage, Option<(u32, u32)>)
 
 /// At most this many finished thumbnails become textures per frame: the GPU
 /// upload happens after the frame is built, so a time budget cannot see it.
-const UPLOADS_PER_FRAME: usize = 8;
+const UPLOADS_PER_FRAME: usize = 20;
+
+/// A request not repeated for this many frames is stale: workers skip it.
+const STALE_FRAMES: u64 = 2;
+
+/// Bits of a priority that hold the request's place in its frame.
+const ORDER_BITS: u32 = 24;
+
+/// The priority of the `order`-th request in `frame`: a later frame wins, and
+/// within a frame the first request wins (callers ask in reading order, the
+/// most important first).
+fn priority(frame: u64, order: u64) -> u64 {
+    let max = (1u64 << ORDER_BITS) - 1;
+    (frame << ORDER_BITS) | (max - order.min(max))
+}
+
+/// The queued job a free worker should take: the highest priority.
+fn pick(jobs: &[Job]) -> Option<usize> {
+    jobs.iter().enumerate().max_by_key(|(_, j)| j.prio.load(Ordering::Relaxed)).map(|(i, _)| i)
+}
 
 /// GPU textures, least recently used out first, but never one drawn in this or
 /// the previous frame; the cap grows to twice what the last frame drew, so a
@@ -160,10 +180,12 @@ pub struct ThumbService {
     rx: Receiver<ThumbResult>,
     textures: TexCache<ThumbKey, ThumbInfo>,
     /// Requested and not finished: the generation of the request and its
-    /// sequence number (shared with the queued job).
+    /// priority (shared with the queued job).
     pending: HashMap<ThumbKey, (u64, Arc<AtomicU64>)>,
     failed: HashSet<ThumbKey>,
-    seq: u64,
+    /// Frames since start, and requests made in this frame.
+    frame: u64,
+    order: u64,
     gen: u64,
     ctx: egui::Context,
     cache_dir: PathBuf,
@@ -175,7 +197,7 @@ impl ThumbService {
             jobs: Mutex::new(Vec::new()),
             cv: Condvar::new(),
             disk_cache: AtomicBool::new(true),
-            min_seq: AtomicU64::new(0),
+            min_prio: AtomicU64::new(0),
         });
         let _ = std::fs::create_dir_all(&cache_dir);
         {
@@ -196,7 +218,7 @@ impl ThumbService {
             let dir = cache_dir.clone();
             std::thread::Builder::new()
                 .name(format!("lumen-thumb-{i}"))
-                .spawn(move || worker(s, tx, c, dir))
+                .spawn(move || worker(s, tx, c, dir, i))
                 .expect("spawn thumb worker");
         }
         ThumbService {
@@ -207,7 +229,8 @@ impl ThumbService {
             textures: TexCache::new(400),
             pending: HashMap::new(),
             failed: HashSet::new(),
-            seq: 0,
+            frame: 1,
+            order: 0,
             gen: 0,
             ctx,
             cache_dir,
@@ -221,6 +244,8 @@ impl ThumbService {
     /// Call once per frame before requesting thumbnails.
     pub fn begin_frame(&mut self) {
         self.textures.begin_frame();
+        self.frame += 1;
+        self.order = 0;
         // Upload finished thumbnails (bounded per frame to keep scrolling smooth).
         let started = std::time::Instant::now();
         let mut uploads = 0;
@@ -257,12 +282,14 @@ impl ThumbService {
             }
         }
         crate::devhook::prof("thumb_upload", started);
-        // Mark everything requested before the previous frame as stale; workers
+        // Mark everything not asked for in the last few frames as stale; workers
         // skip stale jobs, so fast scrolling never builds a backlog.
-        self.shared.min_seq.store(self.seq.saturating_sub(4000), Ordering::Relaxed);
+        self.shared.min_prio.store(priority(self.frame.saturating_sub(STALE_FRAMES), u64::MAX), Ordering::Relaxed);
     }
 
-    /// Get (or request) a thumbnail. Call for visible items, most important first.
+    /// Get (or request) a thumbnail. Call for visible items in reading order,
+    /// most important first, then for the ones just off screen: the first
+    /// request in a frame is made first.
     pub fn get(&mut self, key: &ThumbKey) -> Thumb<'_> {
         if self.textures.contains(key) {
             return Thumb::Ready(self.textures.get(key).unwrap());
@@ -270,16 +297,18 @@ impl ThumbService {
         if self.failed.contains(key) {
             return Thumb::Failed;
         }
-        self.seq += 1;
-        if let Some((_, seq)) = self.pending.get(key) {
-            // Still queued (or running): make it the newest request again.
-            seq.store(self.seq, Ordering::Relaxed);
+        let prio = priority(self.frame, self.order);
+        self.order += 1;
+        if let Some((_, p)) = self.pending.get(key) {
+            // Still queued (or running): asked for again in this frame (an earlier
+            // request in the same frame keeps its place).
+            p.fetch_max(prio, Ordering::Relaxed);
             return Thumb::Pending;
         }
         self.gen += 1;
-        let seq = Arc::new(AtomicU64::new(self.seq));
-        self.pending.insert(key.clone(), (self.gen, seq.clone()));
-        self.shared.jobs.lock().push(Job { key: key.clone(), seq, gen: self.gen });
+        let prio = Arc::new(AtomicU64::new(prio));
+        self.pending.insert(key.clone(), (self.gen, prio.clone()));
+        self.shared.jobs.lock().push(Job { key: key.clone(), prio, gen: self.gen });
         self.shared.cv.notify_one();
         Thumb::Pending
     }
@@ -354,19 +383,24 @@ impl ThumbService {
     }
 }
 
-fn worker(s: Arc<Shared>, tx: Sender<ThumbResult>, ctx: egui::Context, dir: PathBuf) {
+fn worker(s: Arc<Shared>, tx: Sender<ThumbResult>, ctx: egui::Context, dir: PathBuf, index: usize) {
     crate::bg::background_priority();
     loop {
+        // While the image on screen decodes, only the first worker goes on, so
+        // thumbnails do not take the cores it needs (and the filmstrip still fills).
+        if index > 0 {
+            crate::bg::FOREGROUND.wait_idle();
+        }
         let job = {
             let mut jobs = s.jobs.lock();
             loop {
-                if let Some((i, _)) = jobs.iter().enumerate().max_by_key(|(_, j)| j.seq.load(Ordering::Relaxed)) {
+                if let Some(i) = pick(&jobs) {
                     break jobs.swap_remove(i);
                 }
                 s.cv.wait(&mut jobs);
             }
         };
-        if job.seq.load(Ordering::Relaxed) < s.min_seq.load(Ordering::Relaxed) {
+        if job.prio.load(Ordering::Relaxed) < s.min_prio.load(Ordering::Relaxed) {
             let _ = tx.send((job.key, job.gen, Err("stale".into())));
             continue;
         }
@@ -436,7 +470,7 @@ mod tests {
 
     /// A service with no worker threads, so requests stay queued.
     fn idle_service() -> ThumbService {
-        let shared = Arc::new(Shared { jobs: Mutex::new(Vec::new()), cv: Condvar::new(), disk_cache: AtomicBool::new(false), min_seq: AtomicU64::new(0) });
+        let shared = Arc::new(Shared { jobs: Mutex::new(Vec::new()), cv: Condvar::new(), disk_cache: AtomicBool::new(false), min_prio: AtomicU64::new(0) });
         let (_tx, rx) = unbounded();
         ThumbService {
             shared,
@@ -444,15 +478,19 @@ mod tests {
             textures: TexCache::new(400),
             pending: HashMap::new(),
             failed: HashSet::new(),
-            seq: 0,
+            frame: 1,
+            order: 0,
             gen: 0,
             ctx: egui::Context::default(),
             cache_dir: std::env::temp_dir(),
         }
     }
 
-    fn job_seq(j: &Job) -> u64 {
-        j.seq.load(Ordering::Relaxed)
+    /// The order workers would take the queued jobs in.
+    fn work_order(s: &ThumbService) -> Vec<ThumbKey> {
+        let mut jobs: Vec<(u64, ThumbKey)> = s.shared.jobs.lock().iter().map(|j| (j.prio.load(Ordering::Relaxed), j.key.clone())).collect();
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.0));
+        jobs.into_iter().map(|j| j.1).collect()
     }
 
     fn key(i: usize) -> ThumbKey {
@@ -460,17 +498,54 @@ mod tests {
     }
 
     #[test]
-    fn rerequest_bumps_priority_of_queued_job() {
+    fn first_request_in_the_latest_frame_comes_first() {
         let mut s = idle_service();
         for i in 0..10 {
             assert!(matches!(s.get(&key(i)), Thumb::Pending));
         }
-        // Asking again for an older one makes it the newest request.
-        s.get(&key(2));
-        let jobs = s.shared.jobs.lock();
-        assert_eq!(jobs.len(), 10);
-        let newest = jobs.iter().max_by_key(|j| job_seq(j)).unwrap();
-        assert!(newest.key == key(2));
+        // One frame: reading order.
+        assert!(work_order(&s) == (0..10).map(key).collect::<Vec<_>>());
+        {
+            let jobs = s.shared.jobs.lock();
+            assert!(jobs[pick(&jobs).unwrap()].key == key(0));
+        }
+        // Asked again in the same frame: keeps its earlier place.
+        s.get(&key(0));
+        assert!(work_order(&s)[0] == key(0));
+        // Scrolled: the next frame asks for 6..10 and then 2; those come first,
+        // in that order, then the rest of the previous frame's requests.
+        s.begin_frame();
+        for i in [6, 7, 8, 9, 2] {
+            s.get(&key(i));
+        }
+        let want: Vec<ThumbKey> = [6, 7, 8, 9, 2, 0, 1, 3, 4, 5].into_iter().map(key).collect();
+        assert!(work_order(&s) == want);
+    }
+
+    #[test]
+    fn requests_not_repeated_go_stale() {
+        let mut s = idle_service();
+        s.get(&key(0));
+        let p0 = s.pending[&key(0)].1.clone();
+        s.begin_frame();
+        s.get(&key(1));
+        for _ in 0..STALE_FRAMES {
+            let min = s.shared.min_prio.load(Ordering::Relaxed);
+            assert!(p0.load(Ordering::Relaxed) >= min, "stale too soon");
+            s.begin_frame();
+            s.get(&key(1));
+        }
+        let min = s.shared.min_prio.load(Ordering::Relaxed);
+        assert!(p0.load(Ordering::Relaxed) < min, "a request left behind goes stale");
+        assert!(s.pending[&key(1)].1.load(Ordering::Relaxed) >= min, "one asked for every frame does not");
+    }
+
+    #[test]
+    fn priority_orders_by_frame_then_place() {
+        assert!(priority(2, 0) > priority(1, 0));
+        assert!(priority(2, 1_000_000_000) > priority(1, 0));
+        assert!(priority(1, 0) > priority(1, 1));
+        assert!(priority(1, u64::MAX) < priority(1, 5));
     }
 
     #[test]

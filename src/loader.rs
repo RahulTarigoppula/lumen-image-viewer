@@ -390,9 +390,19 @@ fn worker(q: Arc<Queue>, tx: Sender<Msg>, ctx: egui::Context, opts: Arc<Mutex<De
             }
         };
         let live = job.live.clone();
+        // The image on screen: normal priority, and thumbnail workers wait for it.
+        let on_screen = job.priority == 0;
+        let fg = on_screen.then(|| {
+            crate::bg::foreground_priority(true);
+            crate::bg::FOREGROUND.enter()
+        });
         if let Some(msg) = run_job(job, &opts, &tx, &ctx) {
             let _ = tx.send(msg);
             ctx.request_repaint();
+        }
+        if let Some(fg) = fg {
+            drop(fg);
+            crate::bg::foreground_priority(false);
         }
         let mut st = q.jobs.lock();
         if let Some(i) = st.running.iter().position(|p| Arc::ptr_eq(p, &live)) {
