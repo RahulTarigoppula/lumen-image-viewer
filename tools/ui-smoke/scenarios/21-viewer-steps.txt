@@ -1,0 +1,23 @@
+# Viewer: step forward and back through preloaded images. The neighbour in the
+# direction of travel is pre-warmed on the GPU, and the image just left is
+# kept, so each shot right after a step should already be sharp.
+open {media}\RoundA\DeviceX\scene_01.jpg
+wait 3000
+run NextImage
+wait 150
+shot next_quick.png
+wait 1500
+run NextImage
+wait 1500
+run PrevImage
+wait 150
+shot back_quick.png
+run PrevImage
+wait 150
+shot back_again_quick.png
+run ZoomActual
+wait 1000
+shot actual.png
+run NextImage
+wait 1500
+shot next_after_zoom.png

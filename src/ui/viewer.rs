@@ -96,6 +96,27 @@ enum GpuKey {
     Edit(u64),
 }
 
+impl GpuKey {
+    fn decoded(l: &LoadedImage) -> Self {
+        GpuKey::Decoded(Arc::as_ptr(&l.pyramid[0]) as usize)
+    }
+}
+
+/// A GPU copy kept for an image that is not on screen (the one just left, or
+/// a neighbour pre-warmed while the viewer is idle).
+struct SpareGpu {
+    path: PathBuf,
+    key: GpuKey,
+    img: GpuImage,
+    /// Its tiles for the view it will open with are uploaded.
+    warm: bool,
+}
+
+/// GPU copies kept besides the image on screen (so about three in all).
+const GPU_SPARES: usize = 2;
+/// Most texture memory the spare copies may hold together.
+const GPU_SPARE_BYTES: u64 = 512 << 20;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Edge {
     Top,
@@ -321,6 +342,10 @@ pub struct Viewer {
     pub auto_fit: Option<FitMode>,
     zoom_target: Option<(f32, Pos2)>,
     gpu: Option<(PathBuf, GpuKey, GpuImage)>,
+    /// Recently shown and pre-warmed neighbours, most recent first.
+    gpu_spare: Vec<SpareGpu>,
+    /// Direction of the last single step (+1 or -1): preloading looks that way.
+    step_dir: isize,
     /// Pyramid of an edited image being built off the UI thread.
     gpu_build: Option<(PathBuf, GpuKey, Receiver<Vec<Arc<RgbaImage>>>)>,
     preview_tex: Option<(PathBuf, egui::TextureHandle)>,
@@ -398,6 +423,8 @@ impl Viewer {
             auto_fit: Some(FitMode::FitLarge),
             zoom_target: None,
             gpu: None,
+            gpu_spare: Vec::new(),
+            step_dir: 1,
             gpu_build: None,
             preview_tex: None,
             anim: None,
@@ -571,6 +598,8 @@ impl Viewer {
             self.gpu = None;
             self.gpu_build = None;
         }
+        // The neighbours' decoded images are released too.
+        self.gpu_spare.clear();
     }
 
     /// The title of the open tool (or "Crop") when it holds unapplied work.
@@ -633,6 +662,9 @@ impl Viewer {
             self.ask(Pending::Step(delta));
             return false;
         }
+        if delta.abs() == 1 {
+            self.step_dir = delta;
+        }
         let n = self.list.len() as isize;
         let mut i = self.index as isize + delta;
         if wrap {
@@ -678,6 +710,7 @@ impl Viewer {
             self.tool = None;
             self.crop = None;
             self.gpu = None;
+            self.gpu_spare.clear();
             self.gpu_build = None;
             self.pending_lock = None;
             self.auto_fit = self.auto_fit.or(Some(FitMode::FitLarge));
@@ -714,6 +747,7 @@ impl Viewer {
             }
         }
         self.gpu = None;
+        self.gpu_spare.clear();
     }
 
     /// [`replace_path`](Self::replace_path) for many (from, to) pairs at
@@ -734,6 +768,7 @@ impl Viewer {
             }
         }
         self.gpu = None;
+        self.gpu_spare.clear();
     }
 
     /// The image currently displayed (edited version if any).
@@ -889,7 +924,8 @@ impl Viewer {
         let screen = core.ctx.content_rect().size() * core.ctx.pixels_per_point();
         // A video plays through its own decoder; the images next to it still preload.
         if !crate::video::is_video_path(&cur) {
-            core.loader.request(&cur, 0, Some(screen.x.max(screen.y) as u32));
+            let side = preview_side(core.meta.get(&cur).and_then(|m| m.dims), screen);
+            core.loader.request(&cur, 0, Some(side));
         }
         let mut keep = self.preload_set(&core.loader, core.settings.preload_neighbors);
         // A preloaded neighbour that turned out huge is dropped again and not
@@ -914,9 +950,9 @@ impl Viewer {
     }
 
     /// The paths the viewer wants cached, most important first: the current
-    /// image, then neighbours (next, previous, next + 1) as long as the
-    /// estimated total fits the loader's memory budget. Unknown neighbour
-    /// sizes are estimated from the current image.
+    /// image, then neighbours in the direction of travel (three ahead, then
+    /// one behind) as long as the estimated total fits the loader's memory
+    /// budget. Unknown neighbour sizes are estimated from the current image.
     fn preload_set(&self, loader: &crate::loader::Loader, preload: bool) -> Vec<PathBuf> {
         let Some(cur) = self.current().cloned() else { return Vec::new() };
         let mut keep = vec![cur.clone()];
@@ -925,7 +961,8 @@ impl Viewer {
         }
         let estimate = loader.bytes_of(&cur);
         let mut total = estimate.unwrap_or(0);
-        for d in [1isize, -1, 2] {
+        let d = self.step_dir;
+        for d in [d, 2 * d, 3 * d, -d] {
             let i = self.index as isize + d;
             if i < 0 || i as usize >= self.list.len() {
                 continue;
@@ -1073,13 +1110,24 @@ impl Viewer {
             }
             has_alpha = state_ready.as_ref().map(|l| l.decoded.has_alpha).unwrap_or(false);
         } else if let Some(loaded) = &state_ready {
-            let key = GpuKey::Decoded(Arc::as_ptr(&loaded.pyramid[0]) as usize);
+            let key = GpuKey::decoded(loaded);
             if !matches!(&self.gpu, Some((gp, gk, _)) if gp == &path && *gk == key) {
-                self.gpu = Some((path.clone(), key, GpuImage::new(ui.ctx(), &path.display().to_string(), loaded.pyramid.clone())));
+                // A copy kept from before or pre-warmed is already on the GPU.
+                let img = match self.gpu_spare.iter().position(|s| s.path == path && s.key == key) {
+                    Some(i) => self.gpu_spare.remove(i).img,
+                    None => GpuImage::new(ui.ctx(), &path.display().to_string(), loaded.pyramid.clone()),
+                };
+                if let Some((op, ok, og)) = self.gpu.replace((path.clone(), key, img)) {
+                    // Edited versions are not kept: stepping away discards the edit.
+                    if op != path && matches!(ok, GpuKey::Decoded(_)) {
+                        self.gpu_spare.insert(0, SpareGpu { path: op, key: ok, img: og, warm: false });
+                    }
+                }
                 self.anim = None;
             }
             has_alpha = loaded.decoded.has_alpha;
         }
+        self.trim_spare_gpu(core);
         // Size of what is actually on the GPU (the previous edit stays visible,
         // with its own size, while a new pyramid is built).
         if edit_img.is_some() || state_ready.is_some() {
@@ -1177,7 +1225,12 @@ impl Viewer {
                 if let Some(frames) = state_ready.as_ref().and_then(|l| l.decoded.frames.clone()).filter(|_| edit_img.is_none()) {
                     self.paint_animation(ui, &painter, &path, &frames, dest);
                 } else if let Some((_, _, g)) = &mut self.gpu {
-                    g.paint(ui.ctx(), &painter, dest, view, self.zoom, nearest, Color32::WHITE);
+                    let pending = g.paint(ui.ctx(), &painter, dest, view, self.zoom, nearest, Color32::WHITE);
+                    // Nothing left to upload for the image on screen: get the
+                    // next one ready so it is sharp on its first frame.
+                    if !pending && self.zoom_target.is_none() && !self.has_tool() && self.gpu_build.is_none() {
+                        self.prewarm_neighbour(ui, core, view, ppp);
+                    }
                 }
             }
             // Inspect view over the image (not while an edit tool previews).
@@ -1252,7 +1305,7 @@ impl Viewer {
                     let mut shown = false;
                     if let Some(LoadState::Preview(img)) = core.loader.state(&path) {
                         if !matches!(&self.preview_tex, Some((pp, _)) if pp == &path) {
-                            let tex = ui.ctx().load_texture(format!("preview:{}", path.display()), crate::ui::safe::color_image(ui.ctx(), img), egui::TextureOptions::LINEAR);
+                            let tex = ui.ctx().load_texture(format!("preview:{}", path.display()), img.clone(), egui::TextureOptions::LINEAR);
                             self.preview_tex = Some((path.clone(), tex));
                         }
                     }
@@ -1337,6 +1390,81 @@ impl Viewer {
             self.discard_dialog(ui.ctx(), core, &mut ev);
         }
         ev
+    }
+
+    /// Drop spare GPU copies the viewer no longer wants: neighbours the loader
+    /// does not keep (their decoded pyramids are released), stale versions,
+    /// and the least recent ones over the count and memory caps.
+    fn trim_spare_gpu(&mut self, core: &Core) {
+        let keep = &self.keep;
+        self.gpu_spare.retain(|s| keep.contains(&s.path) && core.loader.get_ready(&s.path).is_some_and(|l| GpuKey::decoded(&l) == s.key));
+        self.gpu_spare.truncate(GPU_SPARES);
+        let mut total = 0u64;
+        self.gpu_spare.retain(|s| {
+            total += s.img.resident_bytes();
+            total <= GPU_SPARE_BYTES
+        });
+    }
+
+    /// On an idle frame, upload the tiles of the next image in the direction
+    /// of travel (then the previous one) for the view it will open with,
+    /// through a painter that draws nothing (as the slideshow does). One
+    /// neighbour per frame, a few tiles at a time.
+    fn prewarm_neighbour(&mut self, ui: &Ui, core: &Core, view: Rect, ppp: f32) {
+        if !view.is_positive() {
+            return;
+        }
+        let n = self.list.len() as isize;
+        let wrap = core.settings.loop_navigation;
+        for d in [self.step_dir, -self.step_dir] {
+            let mut i = self.index as isize + d;
+            if wrap && n > 0 {
+                i = i.rem_euclid(n);
+            }
+            if i < 0 || i >= n || i as usize == self.index {
+                continue;
+            }
+            let path = self.list[i as usize].clone();
+            if !self.keep.contains(&path) {
+                continue;
+            }
+            // Animations draw their frames instead of the pyramid.
+            let Some(loaded) = core.loader.get_ready(&path).filter(|l| l.decoded.frames.is_none()) else { continue };
+            let key = GpuKey::decoded(&loaded);
+            let at = match self.gpu_spare.iter().position(|s| s.path == path && s.key == key) {
+                Some(at) => at,
+                None => {
+                    if self.gpu_spare.len() >= GPU_SPARES {
+                        // Make room: the least recent copy goes.
+                        self.gpu_spare.pop();
+                    }
+                    let img = GpuImage::new(ui.ctx(), &path.display().to_string(), loaded.pyramid.clone());
+                    self.gpu_spare.insert(0, SpareGpu { path, key, img, warm: false });
+                    0
+                }
+            };
+            if self.gpu_spare[at].warm {
+                continue;
+            }
+            let img = (self.gpu_spare[at].img.width, self.gpu_spare[at].img.height);
+            let (w, h) = (img.0.max(1) as f32, img.1.max(1) as f32);
+            // The view it will open with: the locked zoom and position, or the fit.
+            let (zoom, center) = if self.lock_zoom && self.auto_fit.is_none() && self.view_img.0 > 0 && self.view_img.1 > 0 {
+                let norm = Vec2::new(self.center.x / self.view_img.0 as f32, self.center.y / self.view_img.1 as f32);
+                (sane_zoom(self.zoom), locked_center(norm, img))
+            } else {
+                let mode = core.settings.fit_mode;
+                (self.fit_zoom(mode, img, self.fit_area(view, mode).size(), ppp), Vec2::new(w / 2.0, h / 2.0))
+            };
+            let min = view.center() - center * zoom / ppp;
+            let dest = Rect::from_min_size(min, Vec2::new(w, h) * zoom / ppp);
+            let nearest = !core.settings.smooth_zoom_in && zoom >= 2.0;
+            let hidden = ui.painter().with_clip_rect(Rect::NOTHING);
+            let s = &mut self.gpu_spare[at];
+            let pending = s.img.paint(ui.ctx(), &hidden, dest, view, zoom, nearest, Color32::TRANSPARENT);
+            s.warm = !pending;
+            return;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2775,6 +2903,21 @@ pub fn advance_animation(frame: usize, next_at: Instant, now: Instant, delay: im
     (f, next)
 }
 
+/// Long side (pixels) of the quick preview asked for the image on screen: what
+/// it fills when fitted to `screen`, so a scaled JPEG decode can be used for
+/// more images (it needs a 2x reduction). The screen's long side while the
+/// image's size is not known.
+fn preview_side(dims: Option<(u32, u32)>, screen: Vec2) -> u32 {
+    let long = screen.x.max(screen.y).max(1.0);
+    match dims {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let z = (screen.x / w as f32).min(screen.y / h as f32).min(1.0);
+            (w.max(h) as f32 * z).round().clamp(256.0, long) as u32
+        }
+        _ => long as u32,
+    }
+}
+
 /// Neighbours bigger than this (decoded bytes) are not kept preloaded: half
 /// the cache budget, and never more than a 60 MP image.
 fn preload_limit(budget: u64) -> u64 {
@@ -3222,6 +3365,45 @@ mod tests {
         assert_eq!(v.preload_set(&l, false), vec![v.list[1].clone()]);
         // protected_paths falls back to the current image before any request.
         assert_eq!(v.protected_paths(), vec![v.list[1].clone()]);
+    }
+
+    #[test]
+    fn preload_follows_the_direction_of_travel() {
+        let mut v = Viewer::new();
+        v.list = ["a", "b", "c", "d", "e", "f", "g"].iter().map(|n| PathBuf::from(format!("Z:/lumen-test/{n}.png"))).collect();
+        v.index = 3;
+        let mut l = crate::loader::Loader::new(egui::Context::default(), 1);
+        let rgba = RgbaImage::new(10, 10); // 400 bytes
+        l.insert(&v.list[3], crate::loader::LoadedImage { decoded: crate::decode::Decoded::from_rgba(rgba.clone(), "t"), pyramid: vec![Arc::new(rgba)], load_ms: 0, file_size: 0, modified: None });
+        l.budget_bytes = 10_000;
+        let at = |v: &Viewer, i: &[usize]| i.iter().map(|&i| v.list[i].clone()).collect::<Vec<_>>();
+        // Forward (the default): three ahead, then one behind.
+        assert_eq!(v.preload_set(&l, true), at(&v, &[3, 4, 5, 6, 2]));
+        // Stepping back turns it around.
+        v.index = 4;
+        assert!(v.step(-1, false, FitMode::FitLarge));
+        assert_eq!(v.index, 3);
+        assert_eq!(v.preload_set(&l, true), at(&v, &[3, 2, 1, 0, 4]));
+        // A jump (Home, End) keeps the direction.
+        v.index = 0;
+        assert!(v.step(3, false, FitMode::FitLarge));
+        assert_eq!(v.preload_set(&l, true), at(&v, &[3, 2, 1, 0, 4]));
+        // Room for the current image plus two: the nearest ones ahead.
+        l.budget_bytes = 1200;
+        assert_eq!(v.preload_set(&l, true), at(&v, &[3, 2, 1]));
+    }
+
+    #[test]
+    fn quick_preview_size_is_what_the_fit_fills() {
+        let screen = Vec2::new(2560.0, 1440.0);
+        // 12 MP phone photo: 1920 px wide when fitted, so a 1/2 JPEG decode serves.
+        assert_eq!(preview_side(Some((4000, 3000)), screen), 1920);
+        // Portrait.
+        assert_eq!(preview_side(Some((3000, 4000)), screen), 1440);
+        // Smaller than the screen: its own size (the decoder refuses then).
+        assert_eq!(preview_side(Some((800, 600)), screen), 800);
+        assert_eq!(preview_side(None, screen), 2560);
+        assert_eq!(preview_side(Some((0, 0)), screen), 2560);
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! An image is kept as a CPU mip pyramid (level 0 = full resolution, each next
 //! level half the size). Only the tiles of the level matching the current zoom
 //! that are actually visible get uploaded, so a 200-megapixel photo opens and
-//! pans as smoothly as a small one. While a tile is uploading, the coarsest
-//! level (always resident, a single small texture) is drawn in its place.
+//! pans as smoothly as a small one. While a tile is uploading, the finest
+//! coarser level already on the GPU is drawn in its place (at worst the
+//! coarsest level, always resident as a single small texture).
 
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
@@ -111,6 +112,56 @@ pub fn gutter_uv(w: u32, h: u32, g: u32) -> Rect {
     Rect::from_min_max(Pos2::new(g as f32 / tw, g as f32 / th), Pos2::new((g + w) as f32 / tw, (g + h) as f32 / th))
 }
 
+/// Texture bytes of a resident texture, its mipmaps included.
+fn tex_bytes(t: &TextureHandle) -> u64 {
+    let [w, h] = t.size();
+    (w * h * 4) as u64 * 4 / 3
+}
+
+/// The tiles of a level of `size` pixels that cover `norm` (a rectangle in
+/// 0..1 image coordinates): (tile index, the part of `norm` it covers, UV of
+/// that part inside the tile's texture). None unless `resident` holds for
+/// every tile needed.
+fn cover(norm: Rect, size: (u32, u32), resident: impl Fn(usize) -> bool) -> Option<Vec<(usize, Rect, Rect)>> {
+    let (lw, lh) = size;
+    if lw == 0 || lh == 0 {
+        return None;
+    }
+    let cols = lw.div_ceil(TILE);
+    let (px0, px1) = (norm.min.x * lw as f32, norm.max.x * lw as f32);
+    let (py0, py1) = (norm.min.y * lh as f32, norm.max.y * lh as f32);
+    // A hundredth of a pixel over a tile edge (rounding between levels) does
+    // not need the next tile.
+    let first = |v: f32, n: u32| (((v + 0.01).max(0.0) as u32) / TILE).min(n.div_ceil(TILE) - 1);
+    let last = |v: f32, n: u32| (((v - 0.01).ceil().max(1.0) as u32 - 1) / TILE).min(n.div_ceil(TILE) - 1);
+    let mut out = Vec::new();
+    for r in first(py0, lh)..=last(py1, lh) {
+        for c in first(px0, lw)..=last(px1, lw) {
+            let idx = (r * cols + c) as usize;
+            if !resident(idx) {
+                return None;
+            }
+            let (tx, ty) = (c * TILE, r * TILE);
+            let (tw, th) = (TILE.min(lw - tx), TILE.min(lh - ty));
+            let x0 = px0.max(tx as f32);
+            let x1 = px1.min((tx + tw) as f32);
+            let y0 = py0.max(ty as f32);
+            let y1 = py1.min((ty + th) as f32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let piece = Rect::from_min_max(Pos2::new(x0 / lw as f32, y0 / lh as f32), Pos2::new(x1 / lw as f32, y1 / lh as f32));
+            let (gw, gh, g) = ((tw + 2 * GUTTER) as f32, (th + 2 * GUTTER) as f32, GUTTER as f32);
+            let uv = Rect::from_min_max(
+                Pos2::new((g + x0 - tx as f32) / gw, (g + y0 - ty as f32) / gh),
+                Pos2::new((g + x1 - tx as f32) / gw, (g + y1 - ty as f32) / gh),
+            );
+            out.push((idx, piece, uv));
+        }
+    }
+    Some(out)
+}
+
 fn tex_options(nearest: bool) -> TextureOptions {
     TextureOptions {
         magnification: if nearest { egui::TextureFilter::Nearest } else { egui::TextureFilter::Linear },
@@ -159,6 +210,12 @@ impl GpuImage {
     /// such as the zoom navigator.
     pub fn overview(&self) -> Option<egui::TextureId> {
         self.top.as_ref().map(|t| t.id())
+    }
+
+    /// GPU memory held by the textures uploaded so far (estimated, with mipmaps).
+    pub fn resident_bytes(&self) -> u64 {
+        let tiles: u64 = self.levels.iter().chain(std::iter::once(&self.nearest0)).flat_map(|l| l.tiles.iter().flatten()).map(tex_bytes).sum();
+        tiles + self.top.as_ref().map_or(0, tex_bytes)
     }
 
     /// Choose the pyramid level for a zoom factor (physical px per image px).
@@ -236,6 +293,8 @@ impl GpuImage {
         let tag = if use_nearest { "n" } else { "" };
         let top_tex = self.top.as_ref().map(|t| t.id());
         let mut meshes: Vec<(egui::TextureId, Rect, Rect)> = Vec::new();
+        // Tiles still missing: (screen rect, the same rect in 0..1 image coordinates).
+        let mut missing: Vec<(Rect, Rect)> = Vec::new();
         for (c, r) in order {
             let idx = (r * level.cols + c) as usize;
             let tx = c * TILE;
@@ -256,13 +315,42 @@ impl GpuImage {
                 Some(t) => meshes.push((t.id(), screen, gutter_uv(tw, th, GUTTER))),
                 None => {
                     pending = true;
+                    // This tile within the whole image.
+                    let norm = Rect::from_min_max(
+                        Pos2::new(tx as f32 / lw as f32, ty as f32 / lh as f32),
+                        Pos2::new((tx + tw) as f32 / lw as f32, (ty + th) as f32 / lh as f32),
+                    );
+                    missing.push((screen, norm));
+                }
+            }
+        }
+        // A missing tile shows the finest level that has that part on the GPU
+        // (for the nearest set, the linear full-resolution tiles first), and
+        // only failing that the coarsest level.
+        let first_fallback = if use_nearest { 0 } else { li + 1 };
+        for (screen, norm) in missing {
+            let found = (first_fallback..self.levels.len()).find_map(|k| {
+                let img = &self.pyramid[k];
+                let lv = &self.levels[k];
+                cover(norm, (img.width(), img.height()), |i| lv.tiles[i].is_some()).map(|pieces| (k, pieces))
+            });
+            match found {
+                Some((k, pieces)) => {
+                    let lv = &mut self.levels[k];
+                    for (i, piece, uv) in pieces {
+                        lv.last_used[i] = self.frame_counter;
+                        if let Some(t) = &lv.tiles[i] {
+                            let rect = Rect::from_min_max(
+                                dest.min + Vec2::new(piece.min.x * dest.width(), piece.min.y * dest.height()),
+                                dest.min + Vec2::new(piece.max.x * dest.width(), piece.max.y * dest.height()),
+                            );
+                            meshes.push((t.id(), rect, uv));
+                        }
+                    }
+                }
+                None => {
                     if let Some(top) = top_tex {
-                        // UV of this tile within the whole image.
-                        let uv = Rect::from_min_max(
-                            Pos2::new(tx as f32 / lw as f32, ty as f32 / lh as f32),
-                            Pos2::new((tx + tw) as f32 / lw as f32, (ty + th) as f32 / lh as f32),
-                        );
-                        meshes.push((top, screen, uv));
+                        meshes.push((top, screen, norm));
                     }
                 }
             }
@@ -422,6 +510,34 @@ mod tests {
             });
             eprintln!("8 tile copies alpha={alpha}: {t:.2} ms");
         }
+    }
+
+    #[test]
+    fn cover_finds_the_tiles_under_a_rectangle() {
+        // 1500x600 level: two tile columns, one row.
+        let all = |_: usize| true;
+        // The left half lies in tile 0 only, at its texture coordinates.
+        let left = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 1.0));
+        let p = cover(left, (1500, 600), all).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, 0);
+        assert_eq!(p[0].1, left);
+        let g = GUTTER as f32;
+        assert!((p[0].2.min.x - g / (1024.0 + 2.0 * g)).abs() < 1e-6);
+        assert!((p[0].2.max.x - (g + 750.0) / (1024.0 + 2.0 * g)).abs() < 1e-6);
+        assert!((p[0].2.max.y - (g + 600.0) / (600.0 + 2.0 * g)).abs() < 1e-6);
+        // The right two thirds span both tiles, split at x = 1024.
+        let right = Rect::from_min_max(Pos2::new(0.4, 0.0), Pos2::new(1.0, 1.0));
+        let p = cover(right, (1500, 600), all).unwrap();
+        assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!((p[0].1.max.x - 1024.0 / 1500.0).abs() < 1e-6);
+        assert!((p[1].1.min.x - 1024.0 / 1500.0).abs() < 1e-6);
+        assert!((p[1].2.max.x - (g + 476.0) / (476.0 + 2.0 * g)).abs() < 1e-6);
+        // Any tile missing: no cover.
+        assert!(cover(right, (1500, 600), |i| i == 0).is_none());
+        assert!(cover(left, (1500, 600), |i| i == 0).is_some());
+        // The whole image of a 2x2-tile level.
+        assert_eq!(cover(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), (2048, 1100), all).unwrap().len(), 4);
     }
 
     #[test]
