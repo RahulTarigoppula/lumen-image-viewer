@@ -1,0 +1,13 @@
+# A folder of several screens: thumbnails fill in reading order, and the next
+# screen is ready before it is scrolled to (shot right after the scroll).
+open {media}\Many
+wait 5000
+shot top.png
+hover 640 450
+scroll -500
+wait 300
+shot next_screen.png
+# Far down: filled again after a moment.
+scroll -3000
+wait 3000
+shot far.png
