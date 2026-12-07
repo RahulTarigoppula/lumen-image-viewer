@@ -542,6 +542,178 @@ pub fn quick_meta(path: &Path) -> QuickMeta {
     }
 }
 
+/// The size and modified time (ns since 1970) of the file at `path`: what a
+/// stored [`QuickMeta`] is valid for. None when it cannot be read.
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((m.len(), t.as_nanos() as u64))
+}
+
+/// One line of the store file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredMeta {
+    p: PathBuf,
+    s: u64,
+    m: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    d: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    t: Option<i64>,
+}
+
+/// Files remembered at most (the oldest go once the file is rewritten).
+const STORE_MAX: usize = 200_000;
+
+#[derive(Default)]
+struct StoreState {
+    loaded: bool,
+    /// Path to (size, modified, meta).
+    map: HashMap<PathBuf, (u64, u64, QuickMeta)>,
+    /// Lines in the file (a file read again adds a line; rewritten when mostly stale).
+    lines: usize,
+    out: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+/// [`QuickMeta`] kept on disk between runs, keyed by path, size and modified
+/// time, so sorting a big folder by date taken reads each file once. A file of
+/// JSON lines next to the thumbnail cache, appended to as files are read.
+pub struct MetaStore {
+    file: Option<PathBuf>,
+    state: Mutex<StoreState>,
+}
+
+impl MetaStore {
+    /// A store in `file` (None: in memory only).
+    pub fn new(file: Option<PathBuf>) -> Self {
+        MetaStore { file, state: Mutex::new(StoreState::default()) }
+    }
+
+    fn load(&self, st: &mut StoreState) {
+        if st.loaded {
+            return;
+        }
+        st.loaded = true;
+        let Some(file) = &self.file else { return };
+        let Ok(text) = std::fs::read_to_string(file) else { return };
+        for line in text.lines() {
+            st.lines += 1;
+            if let Ok(r) = serde_json::from_str::<StoredMeta>(line) {
+                st.map.insert(r.p, (r.s, r.m, QuickMeta { dims: r.d, taken: r.t }));
+            }
+        }
+        // Mostly stale lines (files read again, or gone): write it afresh.
+        if st.lines > 2 * st.map.len() + 1000 || st.map.len() > STORE_MAX {
+            if st.map.len() > STORE_MAX {
+                let extra: Vec<PathBuf> = st.map.keys().skip(STORE_MAX).cloned().collect();
+                for p in extra {
+                    st.map.remove(&p);
+                }
+            }
+            let tmp = file.with_extension("tmp");
+            let mut text = String::new();
+            for (p, &(s, m, q)) in &st.map {
+                if let Ok(line) = serde_json::to_string(&StoredMeta { p: p.clone(), s, m, d: q.dims, t: q.taken }) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, file).is_ok() {
+                st.lines = st.map.len();
+            }
+        }
+    }
+
+    /// The stored meta of `path` when it was read at `stamp` (size, modified).
+    pub fn get(&self, path: &Path, stamp: (u64, u64)) -> Option<QuickMeta> {
+        let mut st = self.state.lock();
+        self.load(&mut st);
+        st.map.get(path).filter(|(s, m, _)| (*s, *m) == stamp).map(|e| e.2)
+    }
+
+    /// Remember `meta` for `path` at `stamp` (written out by [`Self::flush`] at the latest).
+    pub fn put(&self, path: &Path, stamp: (u64, u64), meta: QuickMeta) {
+        use std::io::Write;
+        let mut st = self.state.lock();
+        self.load(&mut st);
+        if st.map.len() >= STORE_MAX && !st.map.contains_key(path) {
+            return;
+        }
+        st.map.insert(path.to_path_buf(), (stamp.0, stamp.1, meta));
+        let Some(file) = &self.file else { return };
+        if st.out.is_none() {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            st.out = std::fs::OpenOptions::new().create(true).append(true).open(file).ok().map(std::io::BufWriter::new);
+        }
+        let rec = StoredMeta { p: path.to_path_buf(), s: stamp.0, m: stamp.1, d: meta.dims, t: meta.taken };
+        if let (Some(out), Ok(line)) = (st.out.as_mut(), serde_json::to_string(&rec)) {
+            if writeln!(out, "{line}").is_err() {
+                st.out = None;
+            }
+        }
+        st.lines += 1;
+    }
+
+    /// Write what was remembered to the file.
+    pub fn flush(&self) {
+        use std::io::Write;
+        if let Some(out) = self.state.lock().out.as_mut() {
+            let _ = out.flush();
+        }
+    }
+}
+
+/// [`quick_meta`] from `store` when the file has not changed since it was
+/// read, read (and stored) otherwise.
+pub fn quick_meta_stored(store: &MetaStore, path: &Path) -> QuickMeta {
+    let stamp = file_stamp(path);
+    if let Some(q) = stamp.and_then(|s| store.get(path, s)) {
+        return q;
+    }
+    let q = quick_meta(path);
+    // Nothing found may be a passing read error: try again next time.
+    if let Some(s) = stamp.filter(|_| q.dims.is_some() || q.taken.is_some()) {
+        store.put(path, s, q);
+    }
+    q
+}
+
+/// True for files on a network share or mapped network drive (slow to open:
+/// more of them are read at once).
+pub fn is_network_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => drive_is_remote(d),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn drive_is_remote(letter: u8) -> bool {
+    let root = format!("{}:\\", letter as char);
+    // DRIVE_REMOTE.
+    unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(root)) == 4 }
+}
+
+#[cfg(not(windows))]
+fn drive_is_remote(_letter: u8) -> bool {
+    false
+}
+
+/// Metadata threads for local files, and for files on a network drive
+/// (mostly waiting for the network, so more of them help).
+const LOCAL_WORKERS: usize = 2;
+const NETWORK_WORKERS: usize = 8;
+
+/// While a folder is read for sorting, it is sorted again this often.
+const RESORT_EVERY: Duration = Duration::from_millis(1000);
+
 struct MetaJob {
     path: PathBuf,
     /// Request sequence number (higher = asked for more recently), shared with
@@ -557,6 +729,7 @@ struct MetaShared {
     hot_from: AtomicU64,
     /// When a worker last asked for a repaint.
     last_repaint: Mutex<Instant>,
+    store: MetaStore,
 }
 
 /// Results for files not on screen ask for a repaint at most this often.
@@ -572,6 +745,13 @@ pub struct MetaService {
     seq: u64,
     /// `seq` at the previous `poll`.
     polled_seq: u64,
+    /// For starting more workers (see [`NETWORK_WORKERS`]).
+    tx: Sender<(PathBuf, QuickMeta)>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    workers: usize,
+    /// Drive roots and shares seen, and whether they are on the network.
+    network: HashMap<PathBuf, bool>,
+    last_resort: Option<Instant>,
 }
 
 /// Index of the most recently requested job.
@@ -579,7 +759,7 @@ fn newest_job(jobs: &[MetaJob]) -> Option<usize> {
     jobs.iter().enumerate().max_by_key(|(_, j)| j.seq.load(Ordering::Relaxed)).map(|(i, _)| i)
 }
 
-fn meta_worker(s: Arc<MetaShared>, tx: Sender<(PathBuf, QuickMeta)>, repaint: impl Fn()) {
+fn meta_worker(s: Arc<MetaShared>, tx: Sender<(PathBuf, QuickMeta)>, repaint: Arc<dyn Fn() + Send + Sync>) {
     loop {
         let job = {
             let mut jobs = s.jobs.lock();
@@ -594,13 +774,16 @@ fn meta_worker(s: Arc<MetaShared>, tx: Sender<(PathBuf, QuickMeta)>, repaint: im
         let p = job.path;
         // A decoder or EXIF parser panicking on a hostile file must not stop
         // this worker for good (the rest would never be read).
-        let meta = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| quick_meta(&p))).unwrap_or_default();
+        let meta = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| quick_meta_stored(&s.store, &p))).unwrap_or_default();
         if tx.send((p, meta)).is_err() {
             return;
         }
         // On-screen results and the last one repaint at once; the rest (a whole
         // folder read for sorting) a few times per second.
         let idle = s.jobs.lock().is_empty();
+        if idle {
+            s.store.flush();
+        }
         let mut last = s.last_repaint.lock();
         if hot || idle || last.elapsed() >= REPAINT_EVERY {
             *last = Instant::now();
@@ -613,16 +796,70 @@ fn meta_worker(s: Arc<MetaShared>, tx: Sender<(PathBuf, QuickMeta)>, repaint: im
 impl MetaService {
     /// `repaint` is called from the worker threads when results are ready
     /// (the app passes a closure that requests a UI repaint).
-    pub fn new(repaint: impl Fn() + Clone + Send + 'static) -> Self {
-        let shared = Arc::new(MetaShared { jobs: Mutex::new(Vec::new()), cv: Condvar::new(), hot_from: AtomicU64::new(0), last_repaint: Mutex::new(Instant::now()) });
-        let (rtx, rx) = unbounded();
-        for i in 0..2 {
-            let s = shared.clone();
-            let rtx = rtx.clone();
-            let repaint = repaint.clone();
-            let _ = std::thread::Builder::new().name(format!("lumen-meta-{i}")).spawn(move || meta_worker(s, rtx, repaint));
+    /// Results are kept on disk next to the thumbnail cache.
+    pub fn new(repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with_store(repaint, Some(crate::settings::cache_dir().join("meta.jsonl")))
+    }
+
+    /// [`Self::new`] keeping results in `store_file` (None: in memory only).
+    pub fn with_store(repaint: impl Fn() + Send + Sync + 'static, store_file: Option<PathBuf>) -> Self {
+        let shared = Arc::new(MetaShared {
+            jobs: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            hot_from: AtomicU64::new(0),
+            last_repaint: Mutex::new(Instant::now()),
+            store: MetaStore::new(store_file),
+        });
+        let (tx, rx) = unbounded();
+        let mut s = MetaService {
+            shared,
+            rx,
+            map: HashMap::new(),
+            requested: HashSet::new(),
+            queued: HashMap::new(),
+            seq: 0,
+            polled_seq: 0,
+            tx,
+            repaint: Arc::new(repaint),
+            workers: 0,
+            network: HashMap::new(),
+            last_resort: None,
+        };
+        s.add_workers(LOCAL_WORKERS);
+        s
+    }
+
+    /// Start workers until there are `n`.
+    fn add_workers(&mut self, n: usize) {
+        while self.workers < n {
+            let (s, tx, repaint) = (self.shared.clone(), self.tx.clone(), self.repaint.clone());
+            if std::thread::Builder::new().name(format!("lumen-meta-{}", self.workers)).spawn(move || meta_worker(s, tx, repaint)).is_err() {
+                return;
+            }
+            self.workers += 1;
         }
-        MetaService { shared, rx, map: HashMap::new(), requested: HashSet::new(), queued: HashMap::new(), seq: 0, polled_seq: 0 }
+    }
+
+    /// True when `path` lies on a network share or drive (asked once per drive or share).
+    fn on_network(&mut self, path: &Path) -> bool {
+        let root: PathBuf = path.components().take(2).collect();
+        if let Some(&n) = self.network.get(&root) {
+            return n;
+        }
+        let n = is_network_path(path);
+        self.network.insert(root, n);
+        n
+    }
+
+    /// After [`Self::poll`] brought results: whether a sort by them is due.
+    /// Once everything asked for is in, and every second while a big folder
+    /// is still being read, so its order settles in steps.
+    pub fn resort_due(&mut self) -> bool {
+        let due = self.pending() == 0 || self.last_resort.is_none_or(|t| t.elapsed() >= RESORT_EVERY);
+        if due {
+            self.last_resort = if self.pending() == 0 { None } else { Some(Instant::now()) };
+        }
+        due
     }
 
     /// Call once per frame: collects finished results (true when there were any).
@@ -652,6 +889,9 @@ impl MetaService {
             return;
         }
         self.requested.insert(path.to_path_buf());
+        if self.workers < NETWORK_WORKERS && self.on_network(path) {
+            self.add_workers(NETWORK_WORKERS);
+        }
         let seq = Arc::new(AtomicU64::new(self.seq));
         self.queued.insert(path.to_path_buf(), seq.clone());
         self.shared.jobs.lock().push(MetaJob { path: path.to_path_buf(), seq });
@@ -992,9 +1232,97 @@ mod tests {
     }
 
     fn idle_service() -> MetaService {
-        let shared = Arc::new(MetaShared { jobs: Mutex::new(Vec::new()), cv: Condvar::new(), hot_from: AtomicU64::new(0), last_repaint: Mutex::new(Instant::now()) });
-        let (_tx, rx) = unbounded();
-        MetaService { shared, rx, map: HashMap::new(), requested: HashSet::new(), queued: HashMap::new(), seq: 0, polled_seq: 0 }
+        let shared = Arc::new(MetaShared {
+            jobs: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            hot_from: AtomicU64::new(0),
+            last_repaint: Mutex::new(Instant::now()),
+            store: MetaStore::new(None),
+        });
+        let (tx, rx) = unbounded();
+        MetaService {
+            shared,
+            rx,
+            map: HashMap::new(),
+            requested: HashSet::new(),
+            queued: HashMap::new(),
+            seq: 0,
+            polled_seq: 0,
+            tx,
+            repaint: Arc::new(|| {}),
+            // No workers are started: as many as there could be.
+            workers: NETWORK_WORKERS,
+            network: HashMap::new(),
+            last_resort: None,
+        }
+    }
+
+    #[test]
+    fn stored_meta_survives_a_restart_until_the_file_changes() {
+        let (d, jpg) = temp_jpeg("store");
+        let file = d.join("meta.jsonl");
+        let _ = std::fs::remove_file(&file);
+        let fresh = quick_meta(&jpg);
+        assert!(fresh.dims.is_some());
+        let store = MetaStore::new(Some(file.clone()));
+        let q = quick_meta_stored(&store, &jpg);
+        assert_eq!((q.dims, q.taken), (fresh.dims, fresh.taken));
+        store.flush();
+        drop(store);
+        // A new run reads it from the file, without opening the image.
+        let stamp = file_stamp(&jpg).unwrap();
+        let store = MetaStore::new(Some(file.clone()));
+        let fake = QuickMeta { dims: Some((1, 2)), taken: Some(42) };
+        assert_eq!(store.get(&jpg, stamp).map(|q| q.dims), Some(fresh.dims));
+        store.put(&jpg, stamp, fake);
+        assert_eq!(quick_meta_stored(&store, &jpg).taken, Some(42));
+        // Another size or time: read again.
+        assert!(store.get(&jpg, (stamp.0 + 1, stamp.1)).is_none());
+        assert!(store.get(&jpg, (stamp.0, stamp.1 + 1)).is_none());
+        // Bad lines are skipped; the last line for a file wins.
+        store.flush();
+        drop(store);
+        std::fs::write(&file, format!("{}\nnot json\n", std::fs::read_to_string(&file).unwrap())).unwrap();
+        let store = MetaStore::new(Some(file.clone()));
+        assert_eq!(store.get(&jpg, stamp).map(|q| q.taken), Some(Some(42)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_store_lines_are_compacted() {
+        let d = std::env::temp_dir().join(format!("lumen-meta-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("meta.jsonl");
+        let store = MetaStore::new(Some(file.clone()));
+        let p = d.join("a.jpg");
+        for i in 0..3000u64 {
+            store.put(&p, (i, 0), QuickMeta { dims: Some((1, 1)), taken: None });
+        }
+        store.flush();
+        drop(store);
+        let store = MetaStore::new(Some(file.clone()));
+        assert!(store.get(&p, (2999, 0)).is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn network_paths_and_resorting_in_steps() {
+        assert!(is_network_path(Path::new(r"\\server\share\photos\a.jpg")));
+        assert!(!is_network_path(Path::new(r"relative\a.jpg")));
+        let mut s = idle_service();
+        for i in 0..3 {
+            s.request(&PathBuf::from(format!(r"C:\Photos\{i}.jpg")));
+        }
+        // The first results sort at once, then at most once a second ...
+        assert!(s.resort_due());
+        assert!(!s.resort_due());
+        // ... and once everything is in.
+        for i in 0..3 {
+            s.map.insert(PathBuf::from(format!(r"C:\Photos\{i}.jpg")), QuickMeta::default());
+        }
+        assert!(s.resort_due());
     }
 
     #[test]

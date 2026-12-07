@@ -417,6 +417,7 @@ impl App {
         let mut loader = Loader::new(ctx.clone(), (cores / 4).clamp(2, 4));
         loader.budget_bytes = settings.cache_budget_mb.max(256) << 20;
         loader.opts.lock().color_manage = settings.color_manage;
+        crate::decode::set_raw_embedded(settings.raw_embedded_jpeg);
         let thumbs = ThumbService::new(ctx.clone(), cores.saturating_sub(2).clamp(2, 12), crate::settings::cache_dir().join("thumbs"));
         thumbs.set_disk_cache(settings.thumb_disk_cache);
         let meta = MetaService::new({
@@ -3314,13 +3315,14 @@ impl App {
         }
         if self.show_settings {
             let mut open = true;
-            let color_before = self.core.settings.color_manage;
+            let color_before = (self.core.settings.color_manage, self.core.settings.raw_embedded_jpeg);
             if crate::ui::settings_window::show(ctx, &mut self.core, &mut open) {
                 self.apply_theme();
                 crate::ui::keymap::install(&self.core.settings);
                 self.core.loader.budget_bytes = self.core.settings.cache_budget_mb.max(256) << 20;
                 self.core.loader.opts.lock().color_manage = self.core.settings.color_manage;
-                if color_before != self.core.settings.color_manage {
+                crate::decode::set_raw_embedded(self.core.settings.raw_embedded_jpeg);
+                if color_before != (self.core.settings.color_manage, self.core.settings.raw_embedded_jpeg) {
                     // Re-decode everything so the change is visible (keep an image being edited).
                     let keep: Vec<PathBuf> = if self.viewer.is_dirty() { self.viewer.current().cloned().into_iter().collect() } else { Vec::new() };
                     self.core.loader.clear_except(&keep);
@@ -3925,7 +3927,7 @@ impl eframe::App for App {
         let protect = self.viewer.protected_paths();
         let changed = self.core.loader.poll(&protect);
         let _ = changed;
-        if self.core.meta.poll() && matches!(self.core.settings.sort_key, crate::settings::SortKey::Dimensions | crate::settings::SortKey::DateTaken) && self.core.meta.pending() == 0 {
+        if self.core.meta.poll() && matches!(self.core.settings.sort_key, crate::settings::SortKey::Dimensions | crate::settings::SortKey::DateTaken) && self.core.meta.resort_due() {
             self.browser.mark_resort();
         }
         self.core.thumbs.begin_frame();

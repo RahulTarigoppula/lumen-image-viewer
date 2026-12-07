@@ -725,6 +725,7 @@ fn viewer(ui: &mut Ui, p: &Palette, s: &mut Settings) -> bool {
         changed |= toggle_row(ui, p, "Loop at folder end", "Going past the last image wraps to the first. Off: a notice, and pressing again opens the next folder.", &mut s.loop_navigation);
         changed |= toggle_row(ui, p, "Next image after rating", "Rating, flagging or labelling an image moves on to the next one, for fast culling.", &mut s.advance_after_tag);
         changed |= toggle_row(ui, p, "Preload neighbours", "Decode the next and previous images in the background for instant switching.", &mut s.preload_neighbors);
+        changed |= toggle_row(ui, p, "RAW: show embedded JPEG", "Show camera RAW files by the JPEG the camera stored in them: much faster, with the camera's colors. Off: develop the raw data.", &mut s.raw_embedded_jpeg);
     });
 
     section_title(ui, p, "Caption & panels");

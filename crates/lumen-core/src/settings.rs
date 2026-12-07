@@ -268,6 +268,9 @@ pub struct Settings {
     /// The crop tool's Lossless choice for JPEGs (last used).
     pub lossless_crop: bool,
     pub color_manage: bool,
+    /// Viewer: show camera RAW files by their embedded JPEG instead of
+    /// developing the raw data (see `decode::set_raw_embedded`).
+    pub raw_embedded_jpeg: bool,
     pub magnifier_zoom: f32,
     pub magnifier_size: f32,
     pub last_folder: Option<PathBuf>,
@@ -396,6 +399,7 @@ impl Default for Settings {
             lossless_jpeg_rotate: true,
             lossless_crop: false,
             color_manage: true,
+            raw_embedded_jpeg: false,
             magnifier_zoom: 3.0,
             magnifier_size: 260.0,
             last_folder: None,

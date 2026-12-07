@@ -28,13 +28,15 @@ const PREVIEW_TAG_SIZE: f32 = 13.0;
 /// Files shown at most with "Include subfolders".
 const MAX_TREE_FILES: usize = 50_000;
 
-/// A folder listing from the background thread.
+/// Part of a folder listing from the background thread (a big folder comes
+/// in batches; the last one has `done` set).
 struct Listing {
     folder: PathBuf,
     res: std::io::Result<Vec<Entry>>,
     mtime: Option<SystemTime>,
     /// "Include subfolders" stopped at its limit.
     cut: bool,
+    done: bool,
 }
 
 pub enum BrowserEvent {
@@ -77,6 +79,13 @@ pub struct Browser {
     pub loading: bool,
     pub error: Option<String>,
     list_rx: Option<Receiver<Listing>>,
+    /// The listing on its way is of a folder just opened: its batches show
+    /// as they come. A folder listed again keeps its old entries on screen
+    /// until the new listing is complete (in `partial` until then).
+    live_listing: bool,
+    /// Some of the listing on its way replaced `entries` already.
+    listing_shown: bool,
+    partial: Vec<Entry>,
     /// Show every picture and video under the folder, subfolders included.
     pub recursive: bool,
     /// The subfolder listing hit its limit (only the first files are shown).
@@ -152,6 +161,9 @@ impl Browser {
             loading: false,
             error: None,
             list_rx: None,
+            live_listing: false,
+            listing_shown: false,
+            partial: Vec::new(),
             recursive: false,
             truncated: false,
             poll_rx: None,
@@ -186,6 +198,9 @@ impl Browser {
 
     /// Start listing `folder` in the background.
     pub fn load(&mut self, folder: PathBuf, ctx: &egui::Context, show_hidden: bool) {
+        self.live_listing = folder != self.folder || self.entries.is_empty();
+        self.listing_shown = false;
+        self.partial.clear();
         if folder != self.folder {
             self.selected.clear();
             self.pending_selection = None;
@@ -200,7 +215,7 @@ impl Browser {
         self.error = None;
         self.dir_mtime = None;
         self.poll_rx = None;
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = crossbeam_channel::unbounded();
         let c = ctx.clone();
         let recursive = self.recursive;
         std::thread::spawn(move || {
@@ -210,9 +225,15 @@ impl Browser {
                 let (v, cut) = catalog::list_tree(&folder, show_hidden, MAX_TREE_FILES);
                 (Ok(v), cut)
             } else {
-                (catalog::list_folder(&folder, show_hidden), false)
+                // Batches as they are found; the listing stops once nobody waits for it.
+                let res = catalog::list_folder_batched(&folder, show_hidden, catalog::LIST_BATCH, catalog::LIST_BATCH_TIME, |v| {
+                    let sent = tx.send(Listing { folder: folder.clone(), res: Ok(v), mtime, cut: false, done: false }).is_ok();
+                    c.request_repaint();
+                    sent
+                });
+                (res.map(|()| Vec::new()), false)
             };
-            let _ = tx.send(Listing { folder, res, mtime, cut });
+            let _ = tx.send(Listing { folder, res, mtime, cut, done: true });
             c.request_repaint();
         });
         self.list_rx = Some(rx);
@@ -458,52 +479,89 @@ impl Browser {
         }
     }
 
-    /// Called every frame: receive listings, poll for folder changes.
-    pub fn tick(&mut self, core: &mut Core) {
-        if let Some(rx) = &self.list_rx {
-            if let Ok(Listing { folder, res, mtime, cut }) = rx.try_recv() {
-                self.list_rx = None;
-                if folder == self.folder {
-                    self.loading = false;
-                    self.dir_mtime = mtime;
-                    self.truncated = cut;
-                    match res {
-                        Ok(entries) => {
-                            // Old item indices point into the old entry list:
-                            // remember the anchor by path and drop them first.
-                            let anchor_path = self.anchor_path();
-                            self.items.clear();
-                            self.entries = entries;
-                            let needs_meta = matches!(core.settings.sort_key, SortKey::Dimensions | SortKey::DateTaken)
-                                || core.settings.browser_view == BrowserView::Details;
-                            if needs_meta {
-                                for e in self.entries.iter().filter(|e| e.kind == EntryKind::Image) {
-                                    core.meta.request(&e.path);
-                                }
-                            }
-                            self.rebuild(core);
-                            if let Some(p) = self.pending_select.take() {
-                                self.set_focus_path(&p);
-                            } else if self.focus.is_none() && !self.items.is_empty() {
-                                // Focus the first media item so arrow keys work immediately.
-                                self.focus = self.items.iter().position(|&e| self.entries[e].is_media()).or(Some(0));
-                            }
-                            if let Some(i) = anchor_path.and_then(|p| self.index_of(&p)) {
-                                self.anchor = Some(i);
-                            }
-                            if let Some(sel) = self.pending_selection.take() {
-                                self.selected = sel;
-                            }
-                        }
-                        Err(e) => {
-                            self.entries.clear();
-                            self.items.clear();
-                            self.error = Some(format!("Can't open this folder: {e}"));
-                        }
-                    }
+    /// Take the batches of the listing on its way: a folder just opened shows
+    /// them at once (sorted as they come); focus and selection are settled
+    /// once the listing is complete.
+    fn receive_listing(&mut self, core: &mut Core) {
+        let Some(rx) = &self.list_rx else { return };
+        let mut got = Vec::new();
+        let mut any = false;
+        // (mtime, cut, error) of the last batch.
+        let mut end: Option<(Option<SystemTime>, bool, Option<std::io::Error>)> = None;
+        while let Ok(Listing { folder, res, mtime, cut, done }) = rx.try_recv() {
+            if folder != self.folder {
+                continue;
+            }
+            any = true;
+            match res {
+                Ok(v) => got.extend(v),
+                Err(e) => {
+                    end = Some((mtime, cut, Some(e)));
+                    break;
                 }
             }
+            if done {
+                end = Some((mtime, cut, None));
+                break;
+            }
         }
+        if !any {
+            return;
+        }
+        if let Some((_, _, Some(e))) = &end {
+            let msg = format!("Can't open this folder: {e}");
+            self.list_rx = None;
+            self.loading = false;
+            self.partial.clear();
+            self.entries.clear();
+            self.items.clear();
+            self.error = Some(msg);
+            return;
+        }
+        // Old item indices point into the old entry list: remember the
+        // anchor by path before they change.
+        let anchor_path = self.anchor_path();
+        if self.live_listing || end.is_some() {
+            let mut new = std::mem::take(&mut self.partial);
+            new.extend(got);
+            if !self.listing_shown {
+                self.listing_shown = true;
+                self.items.clear();
+                self.entries.clear();
+            }
+            let needs_meta = matches!(core.settings.sort_key, SortKey::Dimensions | SortKey::DateTaken) || core.settings.browser_view == BrowserView::Details;
+            if needs_meta {
+                for e in new.iter().filter(|e| e.kind == EntryKind::Image) {
+                    core.meta.request(&e.path);
+                }
+            }
+            self.entries.extend(new);
+            self.rebuild(core);
+        } else {
+            self.partial.extend(got);
+        }
+        let Some((mtime, cut, _)) = end else { return };
+        self.list_rx = None;
+        self.loading = false;
+        self.dir_mtime = mtime;
+        self.truncated = cut;
+        if let Some(p) = self.pending_select.take() {
+            self.set_focus_path(&p);
+        } else if self.focus.is_none() && !self.items.is_empty() {
+            // Focus the first media item so arrow keys work immediately.
+            self.focus = self.items.iter().position(|&e| self.entries[e].is_media()).or(Some(0));
+        }
+        if let Some(i) = anchor_path.and_then(|p| self.index_of(&p)) {
+            self.anchor = Some(i);
+        }
+        if let Some(sel) = self.pending_selection.take() {
+            self.selected = sel;
+        }
+    }
+
+    /// Called every frame: receive listings, poll for folder changes.
+    pub fn tick(&mut self, core: &mut Core) {
+        self.receive_listing(core);
         if self.resort_needed {
             self.resort_needed = false;
             self.rebuild(core);
