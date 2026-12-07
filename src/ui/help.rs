@@ -23,7 +23,7 @@ pub struct Section {
 }
 
 /// Every section: the shortcuts of each keymap mode, then the mouse in the
-/// browser, the viewer (following the wheel setting) and Compare.
+/// browser, the viewer (following the wheel setting), Compare and the slideshow.
 pub fn sections(km: &Keymap, wheel: WheelAction) -> Vec<Section> {
     let mut out = Vec::new();
     for mode in KeyMode::ALL {
@@ -45,7 +45,7 @@ pub fn sections(km: &Keymap, wheel: WheelAction) -> Vec<Section> {
 
 /// What the mouse does in each mode, as (action, effect) pairs. The viewer's
 /// wheel rows follow Settings > Viewer > Mouse wheel.
-fn mouse_rows(wheel: WheelAction) -> [(&'static str, Vec<(&'static str, &'static str)>); 3] {
+fn mouse_rows(wheel: WheelAction) -> [(&'static str, Vec<(&'static str, &'static str)>); 4] {
     let (wheel_does, ctrl_wheel_does) = match wheel {
         WheelAction::Navigate => ("Next / previous image (change in Settings > Viewer)", "Zoom at the pointer"),
         WheelAction::Zoom => ("Zoom at the pointer (change in Settings > Viewer)", "Next / previous image"),
@@ -91,6 +91,7 @@ fn mouse_rows(wheel: WheelAction) -> [(&'static str, Vec<(&'static str, &'static
                 ("Right click", "Menu of the pane"),
             ],
         ),
+        ("Mouse in the slideshow", vec![("Click", "Pause or resume"), ("Wheel", "Next / previous image"), ("Right click", "Previous image")]),
     ]
 }
 
@@ -191,6 +192,11 @@ mod tests {
                 assert!(r.label.to_lowercase().contains("flag") || r.keys.to_lowercase().contains("flag"), "{}", r.label);
             }
         }
+        // The slideshow's keys are listed, and V finds the same command in the viewer and Compare.
+        assert!(labels(&all(), "Slideshow").contains(&"Slideshow: shuffle".to_string()));
+        let v = filtered(all(), "v");
+        assert_eq!(labels(&v, "Viewer").first().map(String::as_str), Some("Pixel values under the pointer"));
+        assert_eq!(labels(&v, "Compare").first().map(String::as_str), Some("Pixel values under the pointer"));
         // Nothing matches: no sections at all.
         assert!(filtered(all(), "qqqzzz").is_empty());
         // An empty query keeps everything.
@@ -213,6 +219,7 @@ mod tests {
         assert!(effect(&zoom, "Wheel").starts_with("Zoom at the pointer"));
         assert_eq!(effect(&zoom, "Ctrl + wheel"), "Next / previous image");
         assert!(!rows(WheelAction::Zoom, "Mouse in Compare").is_empty());
+        assert_eq!(effect(&rows(WheelAction::Zoom, "Mouse in the slideshow"), "Click"), "Pause or resume");
         // Searching mouse rows by their action.
         let wheel = filtered(sections(&km, WheelAction::Navigate), "wheel");
         assert!(wheel.iter().any(|s| s.title == "Mouse in the viewer"));

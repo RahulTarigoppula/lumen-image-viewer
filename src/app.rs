@@ -68,7 +68,10 @@ enum PendingPrompt {
 
 enum Confirm {
     /// `permanent`: some files are on a network or removable drive, which has no Recycle Bin.
-    Delete { files: Vec<PathBuf>, permanent: bool },
+    /// `dont_ask`: the "Don't ask again" box (Recycle Bin deletes only).
+    Delete { files: Vec<PathBuf>, permanent: bool, dont_ask: bool },
+    /// Set as wallpaper (see `App::set_wallpaper`), asked first.
+    Wallpaper { path: PathBuf, as_is: bool, img: Option<Arc<image::RgbaImage>> },
     /// Rotate / flip non-JPEG files by decoding and re-encoding them in place.
     Reencode { files: Vec<PathBuf>, jpegs: Vec<PathBuf>, t: Transform },
     /// Saving in place over a file that changed on disk after it was opened
@@ -363,6 +366,8 @@ pub struct App {
     /// Ctrl+Alt+M asked to open this map link: waiting for the privacy
     /// confirmation (url, "don't ask again" checkbox).
     gps_confirm: Option<(String, bool)>,
+    /// The wallpaper before the last Set as wallpaper, for its notice's Undo (notice id).
+    wallpaper_undo: Option<(u64, fileops::Wallpaper)>,
     /// Open floating windows, oldest first (Esc closes the last one).
     window_stack: Vec<Win>,
     /// Full screen was entered from the viewer: leave it when the viewer closes.
@@ -515,6 +520,7 @@ impl App {
             saving: None,
             undoing: None,
             gps_confirm: None,
+            wallpaper_undo: None,
             window_stack: Vec::new(),
             fullscreen_from_viewer: false,
             maximized_before_fullscreen: false,
@@ -882,6 +888,10 @@ impl App {
             // Compare's own commands land here only outside Compare.
             PanLeft | PanRight | PanUp | PanDown | ViewSideBySide | ViewSplit | ViewDifference | JumpDivider | ToggleLink | SwapAB | AlignToA | ToggleCameraInfo | LineProfile | ToggleMarkup | ToggleReview | ExportReport | KeepOnly | NextScene
             | PrevScene | ToggleScorecard | CompareHelp | VoteLeft | VoteRight | VoteSame => self.core.toasts.info("This works in Compare: select two to four images, then Compare"),
+            // The slideshow reads its own keys; these land here only outside it.
+            SlideshowPause | SlideshowSlower | SlideshowFaster | SlideshowCaption | SlideshowKenBurns | SlideshowShuffle | SlideshowLoop | SlideshowSound | SlideshowHelp => {
+                self.core.toasts.info("This works in a slideshow")
+            }
             CommandPalette => self.palette.toggle(),
             Settings => self.show_settings = !self.show_settings,
             ShortcutsHelp => {
@@ -1875,8 +1885,41 @@ impl App {
         // (or the viewer's edited image) is written as a JPEG first.
         let edited = self.mode == Mode::Viewer && self.viewer.is_dirty();
         let as_is = !edited && matches!(crate::formats::ext_of(&path).as_str(), "jpg" | "jpeg" | "bmp" | "png");
-        // Decoding, encoding and Windows taking the picture take a while: off the UI thread.
-        self.file_jobs.submit("Setting the wallpaper", wallpaper_job(path, as_is, img));
+        // Ctrl+W closes a window in most programs: the desktop changes only when confirmed.
+        self.confirm = Some(Confirm::Wallpaper { path, as_is, img });
+    }
+
+    /// The wallpaper was set: offer to put the one before it back.
+    fn finish_wallpaper(&mut self, previous: Option<fileops::Wallpaper>) {
+        let Some(previous) = previous else {
+            self.core.toasts.success("Desktop wallpaper set");
+            return;
+        };
+        // Apart from the tag notices' ids (those count up from 1).
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some((old, _)) = self.wallpaper_undo.take() {
+            self.core.toasts.dismiss(old);
+        }
+        self.wallpaper_undo = Some((id, previous));
+        self.core.toasts.with_action("Desktop wallpaper set", "Undo", "Put the previous wallpaper back", id);
+    }
+
+    /// A notice's Undo button. False when `id` is not the wallpaper notice's.
+    fn undo_wallpaper_by_id(&mut self, id: u64) -> bool {
+        if !self.wallpaper_undo.as_ref().is_some_and(|(w, _)| *w == id) {
+            return false;
+        }
+        if let Some((_, previous)) = self.wallpaper_undo.take() {
+            self.file_jobs.submit(
+                "Putting the wallpaper back",
+                Box::new(move |_| match fileops::apply_wallpaper(&previous) {
+                    Ok(()) => JobResult::Message { ok: true, text: "Previous wallpaper put back".into() },
+                    Err(e) => JobResult::Message { ok: false, text: e.to_string() },
+                }),
+            );
+        }
+        true
     }
 
     /// Delete, asking first when the setting says so, and always when the files
@@ -1884,7 +1927,7 @@ impl App {
     fn ask_delete(&mut self, files: Vec<PathBuf>) {
         let permanent = fileops::is_permanent_delete(&files);
         if self.core.settings.confirm_delete || permanent {
-            self.confirm = Some(Confirm::Delete { files, permanent });
+            self.confirm = Some(Confirm::Delete { files, permanent, dont_ask: false });
         } else {
             self.delete_files(files);
         }
@@ -2054,6 +2097,7 @@ impl App {
             }
             JobResult::Message { ok: true, text } => self.core.toasts.success(text),
             JobResult::Message { ok: false, text } => self.core.toasts.error(text),
+            JobResult::WallpaperSet { previous } => self.finish_wallpaper(previous),
             JobResult::CopyText(text) => {
                 let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
                 self.core.ctx.copy_text(text);
@@ -2877,6 +2921,7 @@ impl App {
         keymap::set_context(match self.mode {
             Mode::Viewer => KeyMode::Viewer,
             Mode::Compare => KeyMode::Compare,
+            Mode::Slideshow => KeyMode::Slideshow,
             _ => KeyMode::Browser,
         });
         self.track_window_focus(ctx);
@@ -3224,19 +3269,55 @@ impl App {
                 None => {}
             }
         }
-        if let Some(Confirm::Delete { files, permanent }) = &self.confirm {
-            let (files, permanent) = (files.clone(), *permanent);
+        if let Some(Confirm::Delete { files, permanent, dont_ask }) = &mut self.confirm {
+            let permanent = *permanent;
             let what = if files.len() == 1 { format!("\"{}\"", crate::ui::viewer::file_name(&files[0])) } else { format!("{} items", files.len()) };
             let body = if permanent {
                 format!("Delete {what} permanently? This drive has no Recycle Bin, so this cannot be undone.")
             } else {
                 format!("Move {what} to the Recycle Bin?")
             };
-            // Red, but Enter still confirms when the Recycle Bin can undo it (as in Explorer).
-            match widgets::show_confirm_with(ctx, if permanent { "Delete permanently" } else { "Delete" }, &body, "Delete", widgets::ButtonKind::Danger, !permanent, &p) {
+            let mut choice: Option<bool> = None;
+            widgets::modal(ctx, egui::Id::unique(("confirm", "delete")), 400.0, |ui| {
+                widgets::modal_title(ui, if permanent { "Delete permanently" } else { "Delete" });
+                widgets::modal_body(ui, &body);
+                // Recycle Bin deletes can be undone, so they may stop asking; permanent ones always ask.
+                if !permanent {
+                    ui.add_space(10.0);
+                    widgets::checkbox(ui, dont_ask, dont_ask_delete_text(&Command::Undo.shortcut()));
+                }
+                if let Some(r) = widgets::dialog_buttons(ui, &p, "Cancel", "Delete", widgets::ButtonKind::Danger, true) {
+                    choice = Some(r);
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    choice = Some(false);
+                } else if !permanent && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    // Red, but Enter still confirms when the Recycle Bin can undo it (as in Explorer).
+                    choice = Some(true);
+                }
+            });
+            match choice {
                 Some(true) => {
-                    self.confirm = None;
-                    self.delete_files(files);
+                    if let Some(Confirm::Delete { files, permanent, dont_ask }) = self.confirm.take() {
+                        if dont_ask && !permanent {
+                            self.core.settings.confirm_delete = false;
+                            self.core.settings.save();
+                        }
+                        self.delete_files(files);
+                    }
+                }
+                Some(false) => self.confirm = None,
+                None => {}
+            }
+        }
+        if let Some(Confirm::Wallpaper { path, .. }) = &self.confirm {
+            let body = format!("Set \"{}\" as the desktop wallpaper?", crate::ui::viewer::file_name(path));
+            match widgets::show_confirm_with(ctx, "Set as wallpaper", &body, "Set wallpaper", widgets::ButtonKind::Primary, true, &p) {
+                Some(true) => {
+                    if let Some(Confirm::Wallpaper { path, as_is, img }) = self.confirm.take() {
+                        // Decoding, encoding and Windows taking the picture take a while: off the UI thread.
+                        self.file_jobs.submit("Setting the wallpaper", wallpaper_job(path, as_is, img));
+                    }
                 }
                 Some(false) => self.confirm = None,
                 None => {}
@@ -4401,7 +4482,9 @@ impl eframe::App for App {
         // its 12 pt gap) of the viewer, compare and video modes.
         self.core.toasts.set_bottom(if self.mode == Mode::Browser { 44.0 } else { 84.0 });
         if let Some(id) = self.core.toasts.show(&ctx, &p) {
-            self.undo_tags_by_id(id);
+            if !self.undo_wallpaper_by_id(id) {
+                self.undo_tags_by_id(id);
+            }
         }
         self.was_editing = ctx.text_edit_focused();
         crate::devhook::prof("ui_total", frame_start);
@@ -4680,6 +4763,8 @@ enum JobResult {
     Message { ok: bool, text: String },
     /// Text for the clipboard (OCR).
     CopyText(String),
+    /// The desktop wallpaper changed; `previous` puts the one before it back.
+    WallpaperSet { previous: Option<fileops::Wallpaper> },
 }
 
 struct JobProgress {
@@ -5013,30 +5098,46 @@ fn copy_image_job(img: Option<Arc<image::RgbaImage>>, path: PathBuf) -> FileJob 
 
 /// Set as wallpaper: the file at `path` as it is (`as_is`: a JPEG, PNG or
 /// BMP), else `img` or the decoded file, written as a JPEG in Lumen's data
-/// folder first.
+/// folder first. The wallpaper before it is read first, for Undo.
 fn wallpaper_job(path: PathBuf, as_is: bool, img: Option<Arc<image::RgbaImage>>) -> FileJob {
     Box::new(move |_| {
+        let dir = crate::settings::data_dir();
+        let previous = fileops::current_wallpaper(&dir.join("previous wallpaper.jpg")).ok();
         let target = if as_is {
             Ok(path)
         } else {
             job_image(img, &path).and_then(|img| {
-                let dir = crate::settings::data_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let out = dir.join("wallpaper.jpg");
+                let out = fileops::wallpaper_file(&dir, &previous.clone().unwrap_or_default());
                 let opts = SaveOptions { jpeg_quality: 95, ..Default::default() };
                 crate::encode::save(&img, &out, &opts).map(|()| out).map_err(|e| e.to_string())
             })
         };
         match target.and_then(|t| fileops::set_wallpaper(&t, 0).map_err(|e| e.to_string())) {
-            Ok(()) => JobResult::Message { ok: true, text: "Desktop wallpaper set".into() },
+            Ok(()) => JobResult::WallpaperSet { previous },
             Err(text) => JobResult::Message { ok: false, text },
         }
     })
 }
 
+/// The delete question's checkbox: "Don't ask again (Ctrl+Z brings files back)".
+fn dont_ask_delete_text(undo_keys: &str) -> String {
+    match undo_keys.split(" / ").next().filter(|k| !k.is_empty()) {
+        Some(k) => format!("Don't ask again ({k} brings files back)"),
+        None => "Don't ask again".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_question_names_the_undo_key() {
+        assert_eq!(dont_ask_delete_text("Ctrl+Z"), "Don't ask again (Ctrl+Z brings files back)");
+        assert_eq!(dont_ask_delete_text("Ctrl+Z / Alt+Backspace"), "Don't ask again (Ctrl+Z brings files back)");
+        assert_eq!(dont_ask_delete_text(""), "Don't ask again");
+    }
 
     #[test]
     fn edited_copy_names() {

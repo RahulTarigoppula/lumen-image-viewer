@@ -1,12 +1,14 @@
 //! Full-window slideshow: GPU transitions, optional Ken Burns motion, captions,
 //! a progress indicator and an auto-hiding control bar.
 //!
-//! Keys (shown in the on-screen help, `H`):
+//! Keys come from the keymap's Slideshow mode (listed in F1 and the on-screen
+//! help, `H`, and changed in Settings > Keyboard). By default:
 //!   Space / P / click  pause or resume (FastStone convention: Space pauses)
-//!   → / PgDn / wheel ↓ next      ← / PgUp / wheel ↑ previous
+//!   Right / PgDn / wheel down next      Left / PgUp / wheel up previous
 //!   Home / End         first / last
 //!   + / -              longer / shorter interval
-//!   C caption, K Ken Burns, S shuffle, L loop, M sound of videos, H help, Esc exit.
+//!   C caption, K Ken Burns, S shuffle, L loop, M sound of videos, H help.
+//! Esc (exit) is fixed.
 //!
 //! Videos play (muted unless "play sound" is on) and the show moves on when
 //! one ends, or after the longest time set for videos. The next video's
@@ -20,7 +22,9 @@
 //! (offset / scale / alpha / clip); the renderer turns those into tinted,
 //! transformed and clipped `GpuImage::paint` calls.
 
+use super::commands::Command;
 use super::icons as I;
+use super::keymap::{self, KeyMode, Keymap};
 use super::widgets;
 use crate::app::Core;
 use crate::loader::LoadState;
@@ -1090,64 +1094,19 @@ impl Slideshow {
     fn handle_input(&mut self, ui: &mut Ui, core: &mut Core, stage: &egui::Response) -> bool {
         let looping = core.settings.slideshow.loop_show;
         let popup_open = egui::Popup::is_any_open(ui.ctx());
-        let take = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-        if take(Key::Escape) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.help {
                 self.help = false;
             } else if !popup_open {
                 return false;
             }
         }
-        if take(Key::Space) || take(Key::P) {
-            self.toggle_pause();
-        }
-        if take(Key::ArrowRight) || take(Key::PageDown) || take(Key::N) {
-            self.go_rel(1, true);
-        }
-        if take(Key::ArrowLeft) || take(Key::PageUp) || take(Key::Backspace) {
-            self.go_rel(-1, true);
-        }
-        if take(Key::Home) {
-            self.go(0, 1);
-        }
-        if take(Key::End) {
-            let n = self.order.len();
-            if n > 0 {
-                self.go(n - 1, -1);
-            }
-        }
-        let cfg = &mut core.settings.slideshow;
-        if take(Key::Plus) || take(Key::Equals) {
-            cfg.interval_secs = next_interval(cfg.interval_secs, true);
-            self.flash_text();
-        }
-        if take(Key::Minus) {
-            cfg.interval_secs = next_interval(cfg.interval_secs, false);
-            self.flash_text();
-        }
-        if take(Key::C) {
-            cfg.show_caption = !cfg.show_caption;
-        }
-        if take(Key::K) {
-            cfg.ken_burns = !cfg.ken_burns;
-        }
-        if take(Key::L) {
-            cfg.loop_show = !cfg.loop_show;
-        }
-        if take(Key::M) {
-            cfg.video_sound = !cfg.video_sound;
-            self.flash = Some((if cfg.video_sound { I::SPEAKER_HIGH } else { I::SPEAKER_SLASH }, Instant::now()));
-        }
+        // The keymap's Slideshow keys; an extra Shift or Alt still counts, as before.
+        let km = keymap::active();
+        let fired = ui.input_mut(|i| keymap::consume(i, |k, m| km.lookup_lenient(KeyMode::Slideshow, k, m)));
         let mut reshuffle = false;
-        if take(Key::S) {
-            cfg.random_order = !cfg.random_order;
-            reshuffle = true;
-        }
-        if take(Key::H) || take(Key::F1) {
-            self.help = !self.help;
-        }
-        if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "?"))) {
-            self.help = !self.help;
+        for cmd in fired {
+            reshuffle |= self.run_key(cmd, core);
         }
         if reshuffle {
             let r = core.settings.slideshow.random_order;
@@ -1175,6 +1134,41 @@ impl Slideshow {
         }
         self.popup_was_open = popup_open;
         true
+    }
+
+    /// Do a slideshow command from its key. True when the order must be made again (shuffle).
+    fn run_key(&mut self, cmd: Command, core: &mut Core) -> bool {
+        let cfg = &mut core.settings.slideshow;
+        match cmd {
+            Command::SlideshowPause => self.toggle_pause(),
+            Command::NextImage => self.go_rel(1, true),
+            Command::PrevImage => self.go_rel(-1, true),
+            Command::FirstImage => self.go(0, 1),
+            Command::LastImage => {
+                let n = self.order.len();
+                if n > 0 {
+                    self.go(n - 1, -1);
+                }
+            }
+            Command::SlideshowSlower | Command::SlideshowFaster => {
+                cfg.interval_secs = next_interval(cfg.interval_secs, cmd == Command::SlideshowSlower);
+                self.flash_text();
+            }
+            Command::SlideshowCaption => cfg.show_caption = !cfg.show_caption,
+            Command::SlideshowKenBurns => cfg.ken_burns = !cfg.ken_burns,
+            Command::SlideshowLoop => cfg.loop_show = !cfg.loop_show,
+            Command::SlideshowSound => {
+                cfg.video_sound = !cfg.video_sound;
+                self.flash = Some((if cfg.video_sound { I::SPEAKER_HIGH } else { I::SPEAKER_SLASH }, Instant::now()));
+            }
+            Command::SlideshowShuffle => {
+                cfg.random_order = !cfg.random_order;
+                return true;
+            }
+            Command::SlideshowHelp => self.help = !self.help,
+            _ => {}
+        }
+        false
     }
 
     fn flash_text(&mut self) {
@@ -1504,28 +1498,32 @@ impl Slideshow {
         child.add_space(2.0);
 
         let looping = core.settings.slideshow.loop_show;
-        if widgets::icon_button(&mut child, I::SKIP_BACK, "Previous  (← / PgUp)", false).clicked() {
+        let km = keymap::active();
+        let tip = |text: &str, cmd: Command| keymap::tip(text, KeyMode::Slideshow, cmd);
+        if widgets::icon_button(&mut child, I::SKIP_BACK, &tip("Previous", Command::PrevImage), false).clicked() {
             self.go_rel(-1, true);
         }
-        let (icon, tip) = if self.paused { (I::PLAY, "Play  (Space)") } else { (I::PAUSE, "Pause  (Space)") };
-        if widgets::icon_button_sized(&mut child, icon, tip, false, 34.0, 20.0).clicked() {
+        let (icon, play) = if self.paused { (I::PLAY, tip("Play", Command::SlideshowPause)) } else { (I::PAUSE, tip("Pause", Command::SlideshowPause)) };
+        if widgets::icon_button_sized(&mut child, icon, &play, false, 34.0, 20.0).clicked() {
             self.toggle_pause();
         }
-        if widgets::icon_button(&mut child, I::SKIP_FORWARD, "Next  (→ / PgDn)", false).clicked() {
+        if widgets::icon_button(&mut child, I::SKIP_FORWARD, &tip("Next", Command::NextImage), false).clicked() {
             self.go_rel(1, true);
         }
         // The position is in the caption (and the progress line), not repeated here.
         widgets::separator_v(&mut child);
 
         let cfg = &mut core.settings.slideshow;
-        child.label(RichText::new(I::TIMER).size(15.0).color(Color32::from_gray(190))).on_hover_text("Time per slide  (+ / -)");
+        let time_keys = interval_keys(&km);
+        let with_keys = |text: &str| if time_keys.is_empty() { text.to_string() } else { format!("{text}  ({time_keys})") };
+        child.label(RichText::new(I::TIMER).size(15.0).color(Color32::from_gray(190))).on_hover_text(with_keys("Time per slide"));
         widgets::combo("ss-interval").width(62.0).selected_text(fmt_secs(cfg.interval_secs)).show_ui(&mut child, |ui| {
             for v in INTERVALS {
                 ui.selectable_value(&mut cfg.interval_secs, v, fmt_secs(v));
             }
         })
         .response
-        .on_hover_text("How long each picture stays on screen  (+ / -)");
+        .on_hover_text(with_keys("How long each picture stays on screen"));
         child.add_space(4.0);
         child.label(RichText::new(I::SPARKLE).size(15.0).color(Color32::from_gray(190))).on_hover_text("How one picture changes to the next");
         let cur = Transition::from_name(&cfg.transition);
@@ -1546,17 +1544,17 @@ impl Slideshow {
         widgets::separator_v(&mut child);
 
         let mut reshuffle = None;
-        if widgets::icon_button(&mut child, I::SHUFFLE, "Shuffle: show the pictures in random order  (S)", cfg.random_order).clicked() {
+        if widgets::icon_button(&mut child, I::SHUFFLE, &tip("Shuffle: show the pictures in random order", Command::SlideshowShuffle), cfg.random_order).clicked() {
             cfg.random_order = !cfg.random_order;
             reshuffle = Some(cfg.random_order);
         }
-        if widgets::icon_button(&mut child, I::REPEAT, "Loop: start again after the last picture  (L)", looping).clicked() {
+        if widgets::icon_button(&mut child, I::REPEAT, &tip("Loop: start again after the last picture", Command::SlideshowLoop), looping).clicked() {
             cfg.loop_show = !cfg.loop_show;
         }
-        if widgets::icon_button(&mut child, I::FRAME_CORNERS, "Slow pan and zoom on each picture  (K)", cfg.ken_burns).clicked() {
+        if widgets::icon_button(&mut child, I::FRAME_CORNERS, &tip("Slow pan and zoom on each picture", Command::SlideshowKenBurns), cfg.ken_burns).clicked() {
             cfg.ken_burns = !cfg.ken_burns;
         }
-        if widgets::icon_button(&mut child, I::CLOSED_CAPTIONING, "Show the file name and position  (C)", cfg.show_caption).clicked() {
+        if widgets::icon_button(&mut child, I::CLOSED_CAPTIONING, &tip("Show the file name and position", Command::SlideshowCaption), cfg.show_caption).clicked() {
             cfg.show_caption = !cfg.show_caption;
         }
         let mut subfolders = None;
@@ -1564,12 +1562,12 @@ impl Slideshow {
             cfg.include_subfolders = !cfg.include_subfolders;
             subfolders = Some(cfg.include_subfolders);
         }
-        let (icon, tip) = if cfg.video_sound { (I::SPEAKER_HIGH, "Videos play with sound. Click to mute them  (M)") } else { (I::SPEAKER_SLASH, "Videos play without sound. Click to hear them  (M)") };
-        if widgets::icon_button(&mut child, icon, tip, cfg.video_sound).clicked() {
+        let (icon, sound) = if cfg.video_sound { (I::SPEAKER_HIGH, "Videos play with sound. Click to mute them") } else { (I::SPEAKER_SLASH, "Videos play without sound. Click to hear them") };
+        if widgets::icon_button(&mut child, icon, &tip(sound, Command::SlideshowSound), cfg.video_sound).clicked() {
             cfg.video_sound = !cfg.video_sound;
         }
         widgets::separator_v(&mut child);
-        if widgets::icon_button(&mut child, I::QUESTION, "Keyboard shortcuts  (H)", self.help).clicked() {
+        if widgets::icon_button(&mut child, I::QUESTION, &tip("Keyboard shortcuts", Command::SlideshowHelp), self.help).clicked() {
             self.help = !self.help;
         }
         if widgets::icon_button(&mut child, I::X, "Exit slideshow  (Esc)", false).clicked() {
@@ -1590,22 +1588,7 @@ impl Slideshow {
     }
 
     fn help_overlay(&self, ui: &Ui, view: Rect) {
-        let rows: [(&str, &str); 14] = [
-            ("Space / P / click", "Pause or resume"),
-            ("→  PgDn  wheel ↓", "Next image"),
-            ("←  PgUp  wheel ↑", "Previous image"),
-            ("Right-click", "Previous image"),
-            ("Home / End", "First / last image"),
-            ("+ / -", "Longer / shorter interval"),
-            ("C", "Show / hide caption"),
-            ("K", "Ken Burns pan & zoom"),
-            ("S", "Shuffle"),
-            ("L", "Loop"),
-            ("M", "Sound of videos on / off"),
-            ("H  ?", "This help"),
-            ("F11", "Toggle full screen"),
-            ("Esc", "Exit slideshow"),
-        ];
+        let rows = help_rows(&keymap::active());
         let w = 380.0;
         let h = 56.0 + rows.len() as f32 * 24.0;
         let r = Rect::from_center_size(view.center(), Vec2::new(w, h));
@@ -1615,10 +1598,56 @@ impl Slideshow {
         painter.text(r.min + Vec2::new(22.0, 22.0), Align2::LEFT_CENTER, "Slideshow shortcuts", super::theme::semibold(15.0), Color32::WHITE);
         for (i, (k, v)) in rows.iter().enumerate() {
             let y = r.min.y + 52.0 + i as f32 * 24.0;
-            painter.text(Pos2::new(r.min.x + 22.0, y), Align2::LEFT_CENTER, *k, FontId::proportional(13.0), Color32::from_gray(150));
+            painter.text(Pos2::new(r.min.x + 22.0, y), Align2::LEFT_CENTER, k, FontId::proportional(13.0), Color32::from_gray(150));
             painter.text(Pos2::new(r.min.x + 170.0, y), Align2::LEFT_CENTER, *v, FontId::proportional(13.0), Color32::from_gray(235));
         }
     }
+}
+
+/// "+ / -": the first key of a longer and of a shorter time per picture.
+fn interval_keys(km: &Keymap) -> String {
+    [Command::SlideshowSlower, Command::SlideshowFaster]
+        .into_iter()
+        .filter_map(|c| km.keys_for(KeyMode::Slideshow, c).first().map(keymap::format_shortcut))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// The on-screen help: the keymap's Slideshow keys (unbound ones left out),
+/// then the mouse, full screen and Esc.
+fn help_rows(km: &Keymap) -> Vec<(String, &'static str)> {
+    let what = |c: Command| match c {
+        Command::SlideshowPause => "Pause or resume",
+        Command::NextImage => "Next image",
+        Command::PrevImage => "Previous image",
+        Command::FirstImage => "First image",
+        Command::LastImage => "Last image",
+        Command::SlideshowSlower => "Longer time per picture",
+        Command::SlideshowFaster => "Shorter time per picture",
+        Command::SlideshowCaption => "Show / hide caption",
+        Command::SlideshowKenBurns => "Ken Burns pan & zoom",
+        Command::SlideshowShuffle => "Shuffle",
+        Command::SlideshowLoop => "Loop",
+        Command::SlideshowSound => "Sound of videos on / off",
+        Command::SlideshowHelp => "This help",
+        _ => "",
+    };
+    let mut rows: Vec<(String, &'static str)> = keymap::commands_of(KeyMode::Slideshow)
+        .into_iter()
+        .filter_map(|c| {
+            let keys = keymap::mode_text(km, KeyMode::Slideshow, c);
+            (!keys.is_empty()).then(|| (keys, what(c)))
+        })
+        .collect();
+    rows.push(("Click".into(), "Pause or resume"));
+    rows.push(("Wheel".into(), "Next / previous image"));
+    rows.push(("Right-click".into(), "Previous image"));
+    let full = keymap::mode_text(km, KeyMode::Global, Command::ToggleFullscreen);
+    if !full.is_empty() {
+        rows.push((full, "Toggle full screen"));
+    }
+    rows.push(("Esc".into(), "Exit slideshow"));
+    rows
 }
 
 // ---------------------------------------------------------------- tests
@@ -1626,6 +1655,32 @@ impl Slideshow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_and_tooltips_follow_the_keymap() {
+        use crate::ui::keymap::{parse_shortcut, Preset};
+        let mut km = Keymap::preset(Preset::Lumen);
+        let rows = help_rows(&km);
+        let keys_of = |rows: &[(String, &str)], what: &str| rows.iter().find(|(_, w)| *w == what).map(|(k, _)| k.clone());
+        assert_eq!(keys_of(&rows, "Ken Burns pan & zoom").as_deref(), Some("K"));
+        assert_eq!(keys_of(&rows, "This help").as_deref(), Some("H / ?"));
+        assert_eq!(keys_of(&rows, "Toggle full screen").as_deref(), Some("F11"));
+        assert_eq!(rows.last().map(|(k, _)| k.as_str()), Some("Esc"));
+        assert_eq!(interval_keys(&km), "+ / -");
+        // Changed keys show; a command with none is left out.
+        km.set_keys(KeyMode::Slideshow, Command::SlideshowKenBurns, vec![parse_shortcut("B").unwrap()]);
+        km.set_keys(KeyMode::Slideshow, Command::SlideshowLoop, vec![]);
+        km.set_keys(KeyMode::Slideshow, Command::SlideshowFaster, vec![]);
+        let rows = help_rows(&km);
+        assert_eq!(keys_of(&rows, "Ken Burns pan & zoom").as_deref(), Some("B"));
+        assert_eq!(keys_of(&rows, "Loop"), None);
+        assert_eq!(interval_keys(&km), "+");
+        // Every slideshow command has its own line.
+        for c in keymap::commands_of(KeyMode::Slideshow) {
+            assert!(!Keymap::preset(Preset::Lumen).keys_for(KeyMode::Slideshow, c).is_empty(), "{c:?}");
+        }
+        assert_eq!(help_rows(&Keymap::preset(Preset::Lumen)).iter().filter(|(_, w)| w.is_empty()).count(), 0);
+    }
 
     #[test]
     fn easing_endpoints_and_symmetry() {

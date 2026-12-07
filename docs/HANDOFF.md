@@ -85,8 +85,8 @@ Details: [WORKBENCH.md](WORKBENCH.md).
   selected).
 
 ### 3. Inspect image quality by eye
-- **Pixel values**: Shift+V in the viewer, V in compare (same spot in every pane): RGB, hex, Lab, luma.
-- **Inspect views**: Shift+O in the viewer, O in compare: clipping, false color, focus peaking, luma, R, G, B; for
+- **Pixel values**: V in the viewer and in compare (Shift+V too; same spot in every pane): RGB, hex, Lab, luma.
+- **Inspect views**: O in the viewer and in compare (Shift+O too): clipping, false color, focus peaking, luma, R, G, B; for
   photos with an HDR gain map also **Gain map** and **HDR rendition** (with a screen headroom slider).
 - **Zoom navigator**: when zoomed in, the overview in the corner shows the visible part; drag it to pan.
 - **Line profile**: P in compare, drag across an edge; the plot shows each pane and its 10-90% edge width

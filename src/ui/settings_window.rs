@@ -1922,6 +1922,7 @@ fn keyboard(ui: &mut Ui, p: &Palette, core: &mut Core, st: &mut State) -> bool {
             KeyMode::Viewer => "Used while viewing an image. Numpad * always cycles the fit mode.",
             KeyMode::Compare => "Used while comparing images. Esc always goes back; with a mark selected, Del and Backspace delete it.",
             KeyMode::Blind => "Used during a blind test of a project. While the test runs these keys win over the Compare keys.",
+            KeyMode::Slideshow => "Used during a slideshow. Esc always ends it; the wheel and clicks move and pause.",
         },
     );
     ui.add_space(6.0);

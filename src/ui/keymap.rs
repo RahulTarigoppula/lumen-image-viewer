@@ -1,7 +1,7 @@
 //! Remappable keyboard shortcuts.
 //!
 //! A [`Keymap`] holds the bindings of each mode (Global, Browser, Viewer,
-//! Compare and the blind test inside Compare). The defaults of every preset are
+//! Compare, the blind test inside Compare and the slideshow). The defaults of every preset are
 //! defined once in [`Keymap::preset`]; user changes are stored in
 //! `Settings::key_overrides` as "this command in this mode uses exactly these
 //! keys". The active keymap is kept in a process-wide slot so that
@@ -31,10 +31,11 @@ pub enum KeyMode {
     Compare,
     /// The blind test of a project: these keys win over Compare's while it runs.
     Blind,
+    Slideshow,
 }
 
 impl KeyMode {
-    pub const ALL: [KeyMode; 5] = [KeyMode::Global, KeyMode::Browser, KeyMode::Viewer, KeyMode::Compare, KeyMode::Blind];
+    pub const ALL: [KeyMode; 6] = [KeyMode::Global, KeyMode::Browser, KeyMode::Viewer, KeyMode::Compare, KeyMode::Blind, KeyMode::Slideshow];
     pub fn label(self) -> &'static str {
         match self {
             KeyMode::Global => "Global",
@@ -42,6 +43,7 @@ impl KeyMode {
             KeyMode::Viewer => "Viewer",
             KeyMode::Compare => "Compare",
             KeyMode::Blind => "Blind test",
+            KeyMode::Slideshow => "Slideshow",
         }
     }
     pub fn id(self) -> &'static str {
@@ -51,6 +53,7 @@ impl KeyMode {
             KeyMode::Viewer => "viewer",
             KeyMode::Compare => "compare",
             KeyMode::Blind => "blind",
+            KeyMode::Slideshow => "slideshow",
         }
     }
     pub fn from_id(s: &str) -> Option<KeyMode> {
@@ -93,6 +96,7 @@ pub struct Keymap {
     pub viewer: Vec<Binding>,
     pub compare: Vec<Binding>,
     pub blind: Vec<Binding>,
+    pub slideshow: Vec<Binding>,
 }
 
 // ---------------------------------------------------------------- defaults
@@ -169,7 +173,6 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
             ("E", OpenWithEditor),
             ("Alt+Enter", Properties),
             ("Alt+I", Properties),
-            ("Ctrl+W", SetWallpaper),
             ("Ctrl+P", Print),
             ("W", ShowInExplorer),
             ("Ctrl+Alt+M", OpenGpsMap),
@@ -202,10 +205,6 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
             ("Ctrl+Shift+L", ToggleLockZoom),
             ("L", RotateLeft),
             ("R", RotateRight),
-            ("H", FlipHorizontal),
-            ("V", FlipVertical),
-            ("Shift+V", TogglePixelValues),
-            ("Shift+O", CycleInspect),
             ("Ctrl+T", CopyImageText),
             ("X", Crop),
             ("Ctrl+R", Resize),
@@ -231,10 +230,8 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
             ("Ctrl+Shift+S", SaveAs),
             ("Ctrl+C", CopyImage),
             ("Ctrl+V", PasteImage),
-            ("Ctrl+W", SetWallpaper),
             ("Ctrl+P", Print),
             ("I", ToggleInfo),
-            ("Ctrl+H", ToggleHistogram),
             ("M", ToggleMagnifier),
             ("F", ToggleFilmstrip),
             ("K", PlayPause),
@@ -310,6 +307,29 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
             ("Ctrl+Shift+E", ExportReport),
         ],
         KeyMode::Blind => vec![("Left", VoteLeft), ("Right", VoteRight), ("Down", VoteSame), ("Space", VoteSame)],
+        // Esc (leave the slideshow) stays fixed.
+        KeyMode::Slideshow => vec![
+            ("Space", SlideshowPause),
+            ("P", SlideshowPause),
+            ("Right", NextImage),
+            ("PgDn", NextImage),
+            ("N", NextImage),
+            ("Left", PrevImage),
+            ("PgUp", PrevImage),
+            ("Backspace", PrevImage),
+            ("Home", FirstImage),
+            ("End", LastImage),
+            ("+", SlideshowSlower),
+            ("=", SlideshowSlower),
+            ("-", SlideshowFaster),
+            ("C", SlideshowCaption),
+            ("K", SlideshowKenBurns),
+            ("S", SlideshowShuffle),
+            ("L", SlideshowLoop),
+            ("M", SlideshowSound),
+            ("H", SlideshowHelp),
+            ("?", SlideshowHelp),
+        ],
     };
     if matches!(mode, KeyMode::Browser | KeyMode::Viewer) {
         const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -329,12 +349,24 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
 }
 
 /// Extra bindings of the Lumen preset (keys FastStone uses differently or not at all).
+/// V, O and G mean in the viewer what they mean in Compare; the flips and the
+/// wallpaper have no key (menus and the palette).
 fn lumen_extras(mode: KeyMode) -> Vec<(&'static str, Command)> {
     use Command::*;
     match mode {
-        KeyMode::Global | KeyMode::Compare | KeyMode::Blind => vec![],
+        KeyMode::Global | KeyMode::Compare | KeyMode::Blind | KeyMode::Slideshow => vec![],
         KeyMode::Browser => vec![("Space", ToggleFlag), ("`", ToggleFlag)],
-        KeyMode::Viewer => vec![("Z", ZoomActual), ("C", Crop), ("`", ToggleFlag)],
+        KeyMode::Viewer => vec![
+            ("Z", ZoomActual),
+            ("C", Crop),
+            ("`", ToggleFlag),
+            ("V", TogglePixelValues),
+            ("Shift+V", TogglePixelValues),
+            ("O", CycleInspect),
+            ("Shift+O", CycleInspect),
+            ("G", ToggleHistogram),
+            ("Ctrl+H", ToggleHistogram),
+        ],
     }
 }
 
@@ -342,8 +374,17 @@ fn lumen_extras(mode: KeyMode) -> Vec<(&'static str, Command)> {
 fn faststone_extras(mode: KeyMode) -> Vec<(&'static str, Command)> {
     use Command::*;
     match mode {
-        KeyMode::Global | KeyMode::Browser | KeyMode::Compare | KeyMode::Blind => vec![],
-        KeyMode::Viewer => vec![("A", ZoomActual)],
+        KeyMode::Global | KeyMode::Compare | KeyMode::Blind | KeyMode::Slideshow => vec![],
+        KeyMode::Browser => vec![("Ctrl+W", SetWallpaper)],
+        KeyMode::Viewer => vec![
+            ("A", ZoomActual),
+            ("H", FlipHorizontal),
+            ("V", FlipVertical),
+            ("Shift+V", TogglePixelValues),
+            ("Shift+O", CycleInspect),
+            ("Ctrl+H", ToggleHistogram),
+            ("Ctrl+W", SetWallpaper),
+        ],
     }
 }
 
@@ -376,6 +417,18 @@ pub const COMPARE_ONLY: [Command; 21] = [
 /// The blind test's votes.
 pub const BLIND_ONLY: [Command; 3] = [Command::VoteLeft, Command::VoteRight, Command::VoteSame];
 
+/// Default keys added after people could change their keys (2.3: the
+/// viewer's V, O and G of the Lumen preset, as in Compare). Where a user's own
+/// binding already has the key in that mode, the user's binding keeps it.
+const LATER_DEFAULTS: [(KeyMode, &str, Command); 3] = [
+    (KeyMode::Viewer, "V", Command::TogglePixelValues),
+    (KeyMode::Viewer, "O", Command::CycleInspect),
+    (KeyMode::Viewer, "G", Command::ToggleHistogram),
+];
+
+/// Commands that only do something in the slideshow.
+pub const SLIDESHOW_ONLY: [Command; 9] = Command::SLIDESHOW;
+
 /// The commands that can have keys in `mode`, in the order the keyboard
 /// editor and the shortcuts window list them.
 pub fn commands_of(mode: KeyMode) -> Vec<Command> {
@@ -388,7 +441,22 @@ pub fn commands_of(mode: KeyMode) -> Vec<Command> {
             v
         }
         KeyMode::Blind => BLIND_ONLY.to_vec(),
-        _ => Command::all().into_iter().filter(|c| !COMPARE_ONLY.contains(c) && !BLIND_ONLY.contains(c)).collect(),
+        KeyMode::Slideshow => vec![
+            SlideshowPause,
+            NextImage,
+            PrevImage,
+            FirstImage,
+            LastImage,
+            SlideshowSlower,
+            SlideshowFaster,
+            SlideshowCaption,
+            SlideshowKenBurns,
+            SlideshowShuffle,
+            SlideshowLoop,
+            SlideshowSound,
+            SlideshowHelp,
+        ],
+        _ => Command::all().into_iter().filter(|c| !COMPARE_ONLY.contains(c) && !BLIND_ONLY.contains(c) && !SLIDESHOW_ONLY.contains(c)).collect(),
     }
 }
 
@@ -413,10 +481,21 @@ impl Keymap {
     /// The preset chosen in settings with the user's overrides applied.
     pub fn from_settings(s: &Settings) -> Keymap {
         let mut km = Keymap::preset(Preset::from_id(&s.keymap_preset));
+        let mut overridden: Vec<(KeyMode, Command)> = Vec::new();
         for o in &s.key_overrides {
             let (Some(mode), Some(cmd)) = (KeyMode::from_id(&o.mode), Command::from_id(&o.command)) else { continue };
             let keys: Vec<KeyboardShortcut> = o.keys.iter().filter_map(|k| parse_shortcut(k)).collect();
             km.set_keys(mode, cmd, keys);
+            overridden.push((mode, cmd));
+        }
+        // A key the user already gave another command keeps doing that: a
+        // newer default on the same key steps aside.
+        for (mode, key, cmd) in LATER_DEFAULTS {
+            let Some(k) = parse_shortcut(key) else { continue };
+            let taken = km.bindings(mode).iter().any(|(s, c)| *s == k && *c != cmd && overridden.contains(&(mode, *c)));
+            if taken && !overridden.contains(&(mode, cmd)) {
+                km.bindings_mut(mode).retain(|(s, c)| !(*s == k && *c == cmd));
+            }
         }
         km
     }
@@ -428,6 +507,7 @@ impl Keymap {
             KeyMode::Viewer => &self.viewer,
             KeyMode::Compare => &self.compare,
             KeyMode::Blind => &self.blind,
+            KeyMode::Slideshow => &self.slideshow,
         }
     }
 
@@ -438,6 +518,7 @@ impl Keymap {
             KeyMode::Viewer => &mut self.viewer,
             KeyMode::Compare => &mut self.compare,
             KeyMode::Blind => &mut self.blind,
+            KeyMode::Slideshow => &mut self.slideshow,
         }
     }
 
@@ -481,6 +562,7 @@ impl Keymap {
             KeyMode::Viewer => &[KeyMode::Viewer, KeyMode::Global],
             KeyMode::Compare => &[KeyMode::Compare, KeyMode::Global],
             KeyMode::Blind => &[KeyMode::Blind, KeyMode::Global],
+            KeyMode::Slideshow => &[KeyMode::Slideshow, KeyMode::Global],
         };
         let mut out = Vec::new();
         for &m in modes {
@@ -566,6 +648,7 @@ fn context() -> KeyMode {
         2 => KeyMode::Viewer,
         3 => KeyMode::Compare,
         4 => KeyMode::Blind,
+        5 => KeyMode::Slideshow,
         _ => KeyMode::Browser,
     }
 }
@@ -586,6 +669,9 @@ pub fn shortcut_text(cmd: Command) -> String {
     let ctx = context();
     if matches!(ctx, KeyMode::Compare | KeyMode::Blind) {
         return [KeyMode::Compare, KeyMode::Blind, KeyMode::Global].into_iter().map(|m| mode_text(&km, m, cmd)).find(|t| !t.is_empty()).unwrap_or_default();
+    }
+    if ctx == KeyMode::Slideshow || SLIDESHOW_ONLY.contains(&cmd) {
+        return [KeyMode::Slideshow, KeyMode::Global].into_iter().map(|m| mode_text(&km, m, cmd)).find(|t| !t.is_empty()).unwrap_or_default();
     }
     let order: [KeyMode; 3] = match ctx {
         KeyMode::Viewer => [KeyMode::Viewer, KeyMode::Global, KeyMode::Browser],
@@ -796,7 +882,7 @@ mod tests {
             }
             // Global shortcuts must not be shadowed by a mode binding.
             for (g, gc) in &km.global {
-                for mode in [KeyMode::Browser, KeyMode::Viewer, KeyMode::Compare, KeyMode::Blind] {
+                for mode in [KeyMode::Browser, KeyMode::Viewer, KeyMode::Compare, KeyMode::Blind, KeyMode::Slideshow] {
                     assert!(km.commands_for(mode, *g).is_empty(), "{p:?}: global {} ({gc:?}) also bound in {mode:?}", format_shortcut(g));
                 }
             }
@@ -855,6 +941,103 @@ mod tests {
         assert_eq!(mode_text(&km, KeyMode::Viewer, Command::PlayPause), "K");
         assert_eq!(mode_text(&km, KeyMode::Viewer, Command::ToggleFlag), "Q / \\");
         assert_eq!(mode_text(&km, KeyMode::Global, Command::Settings), "Ctrl+, / F12");
+        assert_eq!(mode_text(&km, KeyMode::Viewer, Command::TogglePixelValues), "V / Shift+V");
+        assert_eq!(mode_text(&km, KeyMode::Viewer, Command::CycleInspect), "O / Shift+O");
+        assert_eq!(mode_text(&km, KeyMode::Viewer, Command::ToggleHistogram), "G / Ctrl+H");
+        assert_eq!(mode_text(&km, KeyMode::Viewer, Command::FlipHorizontal), "");
+        assert_eq!(mode_text(&km, KeyMode::Slideshow, Command::SlideshowPause), "Space / P");
+        assert_eq!(mode_text(&km, KeyMode::Slideshow, Command::SlideshowHelp), "H / ?");
+    }
+
+    #[test]
+    fn viewer_keys_mean_what_they_mean_in_compare() {
+        let km = Keymap::preset(Preset::Lumen);
+        let none = Modifiers::NONE;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, cmd) in [(Key::V, Command::TogglePixelValues), (Key::O, Command::CycleInspect), (Key::G, Command::ToggleHistogram)] {
+            assert_eq!(km.lookup(KeyMode::Viewer, key, none), Some(cmd), "{key:?}");
+            assert_eq!(km.lookup(KeyMode::Compare, key, none), Some(cmd), "{key:?}");
+        }
+        // The old keys still work.
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::V, Modifiers::SHIFT), Some(Command::TogglePixelValues));
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::O, Modifiers::SHIFT), Some(Command::CycleInspect));
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::H, ctrl), Some(Command::ToggleHistogram));
+        // Flips (they write to the file) and the wallpaper have no key; menus and the palette keep them.
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::H, none), None);
+        for mode in KeyMode::ALL {
+            assert!(km.keys_for(mode, Command::FlipHorizontal).is_empty() && km.keys_for(mode, Command::FlipVertical).is_empty(), "{mode:?}");
+            assert!(km.keys_for(mode, Command::SetWallpaper).is_empty(), "{mode:?}");
+            assert!(km.lookup(mode, Key::W, ctrl).is_none(), "{mode:?}");
+        }
+        assert!(commands_of(KeyMode::Viewer).contains(&Command::FlipHorizontal));
+        assert!(commands_of(KeyMode::Viewer).contains(&Command::SetWallpaper));
+        // FastStone keeps its keys.
+        let fs = Keymap::preset(Preset::FastStone);
+        assert_eq!(fs.lookup(KeyMode::Viewer, Key::H, none), Some(Command::FlipHorizontal));
+        assert_eq!(fs.lookup(KeyMode::Viewer, Key::V, none), Some(Command::FlipVertical));
+        assert_eq!(fs.lookup(KeyMode::Viewer, Key::V, Modifiers::SHIFT), Some(Command::TogglePixelValues));
+        assert_eq!(fs.lookup(KeyMode::Viewer, Key::H, ctrl), Some(Command::ToggleHistogram));
+        assert_eq!(fs.lookup(KeyMode::Viewer, Key::W, ctrl), Some(Command::SetWallpaper));
+        assert_eq!(fs.lookup(KeyMode::Browser, Key::W, ctrl), Some(Command::SetWallpaper));
+    }
+
+    #[test]
+    fn saved_keys_survive_the_new_viewer_defaults() {
+        // A 2.2 settings file: H and V flips kept by hand, G given to the info panel.
+        let json = r#"{"key_overrides":[
+            {"mode":"viewer","command":"FlipHorizontal","keys":["H"]},
+            {"mode":"viewer","command":"FlipVertical","keys":["V"]},
+            {"mode":"viewer","command":"ToggleInfo","keys":["I","G"]}]}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        let km = Keymap::from_settings(&s);
+        let none = Modifiers::NONE;
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::H, none), Some(Command::FlipHorizontal));
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::V, none), Some(Command::FlipVertical));
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::G, none), Some(Command::ToggleInfo));
+        assert_eq!(km.commands_for(KeyMode::Viewer, parse_shortcut("V").unwrap()), vec![Command::FlipVertical]);
+        assert_eq!(km.commands_for(KeyMode::Viewer, parse_shortcut("G").unwrap()), vec![Command::ToggleInfo]);
+        // The new commands keep their other keys, and the untouched O is new.
+        assert_eq!(km.keys_for(KeyMode::Viewer, Command::TogglePixelValues), vec![parse_shortcut("Shift+V").unwrap()]);
+        assert_eq!(km.keys_for(KeyMode::Viewer, Command::ToggleHistogram), vec![parse_shortcut("Ctrl+H").unwrap()]);
+        assert_eq!(km.lookup(KeyMode::Viewer, Key::O, none), Some(Command::CycleInspect));
+        // Without overrides everyone gets the new keys.
+        assert_eq!(Keymap::from_settings(&Settings::default()), Keymap::preset(Preset::Lumen));
+        // A key changed on purpose to V stays with V's command after a save.
+        let mut km2 = Keymap::preset(Preset::Lumen);
+        km2.set_keys(KeyMode::Viewer, Command::TogglePixelValues, vec![parse_shortcut("Alt+V").unwrap()]);
+        let s2 = Settings { key_overrides: km2.diff_from(Preset::Lumen), ..Settings::default() };
+        assert_eq!(Keymap::from_settings(&s2).lookup(KeyMode::Viewer, Key::V, none), None);
+    }
+
+    #[test]
+    fn slideshow_keys_come_from_the_keymap() {
+        for p in Preset::ALL {
+            let km = Keymap::preset(p);
+            let none = Modifiers::NONE;
+            assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::Space, none), Some(Command::SlideshowPause));
+            assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::ArrowRight, none), Some(Command::NextImage));
+            assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::Backspace, none), Some(Command::PrevImage));
+            assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::Plus, Modifiers::SHIFT), Some(Command::SlideshowSlower));
+            assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::Questionmark, Modifiers::SHIFT), Some(Command::SlideshowHelp));
+            assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::Escape, none), None);
+            // Every bound command is listed in the Slideshow tab and F1, and only there.
+            for (sc, c) in &km.slideshow {
+                assert!(commands_of(KeyMode::Slideshow).contains(c), "{c:?}");
+                assert!(km.conflicts(KeyMode::Slideshow, *sc, *c).is_empty(), "{}", format_shortcut(sc));
+            }
+            for c in SLIDESHOW_ONLY {
+                assert!(!km.keys_for(KeyMode::Slideshow, c).is_empty(), "{c:?} has no key");
+                assert!(!commands_of(KeyMode::Viewer).contains(&c) && !Command::palette().contains(&c), "{c:?}");
+            }
+        }
+        // Remapped and saved like any other key.
+        let mut km = Keymap::preset(Preset::Lumen);
+        km.set_keys(KeyMode::Slideshow, Command::SlideshowKenBurns, vec![parse_shortcut("B").unwrap()]);
+        let s = Settings { key_overrides: km.diff_from(Preset::Lumen), ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let km = Keymap::from_settings(&back);
+        assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::B, Modifiers::NONE), Some(Command::SlideshowKenBurns));
+        assert_eq!(km.lookup_lenient(KeyMode::Slideshow, Key::K, Modifiers::NONE), None);
     }
 
     #[test]

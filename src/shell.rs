@@ -182,7 +182,7 @@ fn reg_open(path: &str) -> Option<Key> {
 }
 
 /// Set a REG_SZ value (`name` = "" for the key's default value), creating the key if needed.
-fn reg_set(path: &str, name: &str, value: &str) -> anyhow::Result<()> {
+pub(crate) fn reg_set(path: &str, name: &str, value: &str) -> anyhow::Result<()> {
     let key = reg_create(path)?;
     let n = wide(name);
     let data = wide(value);
@@ -194,7 +194,7 @@ fn reg_set(path: &str, name: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn reg_get(path: &str, name: &str) -> Option<String> {
+pub(crate) fn reg_get(path: &str, name: &str) -> Option<String> {
     let key = reg_open(path)?;
     let n = wide(name);
     let mut ty = REG_VALUE_TYPE::default();
