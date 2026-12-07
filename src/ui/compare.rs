@@ -952,6 +952,10 @@ impl Compare {
     pub fn new_scene(paths: Vec<PathBuf>, core: &Core, link: SceneLink, root: &std::path::Path) -> Self {
         let mut c = Self::new(paths, core);
         c.rv = ReviewUi::new_in(&c.paths, super::review::project_reviews_dir(root), Some(root.to_path_buf()));
+        // A blind test always starts side by side, with nothing over the images.
+        if link.blind {
+            c.apply_setup(&CompareSetup::default());
+        }
         c.link = Some(link);
         c
     }

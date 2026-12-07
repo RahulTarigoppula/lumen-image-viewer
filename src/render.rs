@@ -38,7 +38,7 @@ struct FrameUploads {
 
 impl FrameUploads {
     fn id() -> egui::Id {
-        egui::Id::new("render-frame-uploads")
+        egui::Id::NULL.with("render-frame-uploads")
     }
 
     /// What this frame has used (nothing in a new frame).
@@ -475,7 +475,8 @@ mod tests {
         assert_eq!(g.tiles, MAX_TILE_UPLOADS - 1);
         assert!(!g.left(1, zero) && g.left(0, zero));
         // The next frame starts afresh.
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
         assert_eq!(FrameUploads::get(&ctx).tiles, 0);
     }
 
