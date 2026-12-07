@@ -2,6 +2,10 @@
 open {media}\RoundA\DeviceX
 wait 3000
 shot grid.png
+# Arrow keys show the keyboard focus ring; the click below hides it again.
+key Right
+wait 400
+shot keyboard_focus.png
 # Click the second thumbnail (window points at 1280 x 800), open it with Enter, back with Escape.
 click 570 160
 wait 500
