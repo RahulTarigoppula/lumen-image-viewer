@@ -1441,6 +1441,15 @@ pub struct Toast {
     action: Option<(String, String, u64)>,
 }
 
+/// How long a toast takes to fade out after its time is up.
+const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
+
+/// Opacity of a toast whose time is up at `until` (1 until then, 0 once faded out).
+fn toast_fade_out(now: Instant, until: Instant) -> f32 {
+    let past = now.saturating_duration_since(until).as_secs_f32();
+    (1.0 - past / TOAST_FADE_OUT.as_secs_f32()).clamp(0.0, 1.0)
+}
+
 /// Bottom-centre notifications. Use `success` for completed actions ("Path copied"),
 /// `info` for neutral news and `error` for failures (shown longer).
 #[derive(Default)]
@@ -1492,7 +1501,8 @@ impl Toasts {
     /// Draw the notices. Returns the id of a toast button clicked this frame.
     pub fn show(&mut self, ctx: &egui::Context, p: &Palette) -> Option<u64> {
         let now = Instant::now();
-        self.items.retain(|t| t.until > now);
+        // Kept a moment past their time while they fade out.
+        self.items.retain(|t| t.until + TOAST_FADE_OUT > now);
         if self.items.is_empty() {
             return None;
         }
@@ -1511,15 +1521,18 @@ impl Toasts {
             let age = now.duration_since(t.born).as_secs_f32();
             let k = (age / 0.16).min(1.0);
             let k = 1.0 - (1.0 - k) * (1.0 - k);
-            animating |= k < 1.0;
+            // Then fade out with a 4 pt drop.
+            let out = toast_fade_out(now, t.until);
+            let leaving = t.until <= now;
+            animating |= k < 1.0 || leaving;
             // Above the panels and the status bar but below floating windows and
             // dialogs, so a toast never hides a window's buttons.
             let resp = egui::Area::new(egui::Id::unique(("toast", i)))
                 .order(egui::Order::Background)
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y - screen.max.y + 8.0 * (1.0 - k)))
-                .interactable(true)
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y - screen.max.y + 8.0 * (1.0 - k) + 4.0 * (1.0 - out)))
+                .interactable(!leaving)
                 .show(ctx, |ui| {
-                    ui.multiply_opacity(k);
+                    ui.multiply_opacity(k * out);
                     egui::Frame::new()
                         .fill(p.raised)
                         .stroke(Stroke::new(1.0, p.border))
@@ -1536,7 +1549,7 @@ impl Toasts {
                                 if let Some((label, tip, id)) = &t.action {
                                     ui.add_space(4.0);
                                     let b = ui.add(egui::Button::new(RichText::new(label).font(text::body_strong()).color(p.accent_text)).frame(false));
-                                    if b.on_hover_text(tip.as_str()).clicked() {
+                                    if b.on_hover_text(tip.as_str()).clicked() && !leaving {
                                         clicked = Some(*id);
                                     }
                                 }
@@ -1547,7 +1560,7 @@ impl Toasts {
             if t.action.is_some() {
                 if clicked.is_some_and(|c| t.action.as_ref().is_some_and(|a| a.2 == c)) {
                     t.until = now;
-                } else if pointer.is_some_and(|pos| resp.response.rect.contains(pos)) {
+                } else if !leaving && pointer.is_some_and(|pos| resp.response.rect.contains(pos)) {
                     t.until = t.until.max(now + Duration::from_millis(1500));
                 }
             }
@@ -1837,6 +1850,16 @@ mod tests {
         assert!(navigator_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 80.0)), 1.5, &[]).is_none());
         assert!(navigator_rect(area, 4.0 / 3.0, &[area]).is_none());
         assert!(navigator_rect(area, f32::NAN, &[]).is_none());
+    }
+
+    #[test]
+    fn toasts_fade_out_after_their_time() {
+        let until = Instant::now();
+        assert_eq!(toast_fade_out(until - Duration::from_millis(50), until), 1.0);
+        assert_eq!(toast_fade_out(until, until), 1.0);
+        let half = toast_fade_out(until + Duration::from_millis(100), until);
+        assert!((half - 0.5).abs() < 0.01, "{half}");
+        assert_eq!(toast_fade_out(until + Duration::from_millis(300), until), 0.0);
     }
 
     #[test]
