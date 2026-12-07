@@ -225,6 +225,7 @@ impl Browser {
     /// Start listing `folder` in the background.
     pub fn load(&mut self, folder: PathBuf, ctx: &egui::Context, show_hidden: bool) {
         if folder != self.folder {
+            widgets::clear_keyboard_focus(ctx);
             self.selected.clear();
             self.pending_selection = None;
             self.focus = None;
@@ -537,7 +538,7 @@ impl Browser {
                         Err(e) => {
                             self.entries.clear();
                             self.items.clear();
-                            self.error = Some(format!("Can't open this folder: {e}"));
+                            self.error = Some(format!("{e}"));
                         }
                     }
                 }
@@ -1040,9 +1041,7 @@ impl Browser {
     fn preview_pane(&mut self, ui: &mut Ui, core: &mut Core, ev: &mut Vec<BrowserEvent>) {
         let p = core.pal;
         let Some(entry) = self.focus.and_then(|i| self.item(i)).cloned() else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("No file selected").color(p.faint));
-            });
+            widgets::empty_state(ui, &p, I::IMAGE, "No file selected", "Pick a picture or video to see it here.", None);
             return;
         };
         let avail = ui.available_size();
@@ -1085,21 +1084,21 @@ impl Browser {
         let key = ThumbKey::new(&entry.path, entry.size, entry.modified);
         let ready = if entry.is_media() {
             match core.thumbs.get(&key) {
-                Thumb::Ready(t) => Some((t.tex.id(), t.tex.size_vec2(), t.source_dims)),
+                Thumb::Ready(t) => Some((t.tex.id(), t.tex.size_vec2(), t.source_dims, fade_in(ui.ctx(), t.ready_at))),
                 Thumb::Pending => None,
                 Thumb::Failed => None,
             }
         } else {
             None
         };
-        if let Some((id, ts, source)) = ready {
+        if let Some((id, ts, source, alpha)) = ready {
             let s = cap_upscale((size.x / ts.x).min(size.y / ts.y), ts, source);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(size.x, ts.y * s), Sense::hover());
             let r = Rect::from_center_size(rect.center(), ts * s);
             if dims.is_none() {
                 *dims = source;
             }
-            ui.painter().add(egui::epaint::RectShape::filled(r, cr, Color32::WHITE).with_texture(id, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+            ui.painter().add(egui::epaint::RectShape::filled(r, cr, Color32::WHITE.gamma_multiply(alpha)).with_texture(id, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
             return;
         }
         // Placeholder well: a folder, a thumbnail on the way or one that failed.
@@ -1132,9 +1131,7 @@ impl Browser {
             self.tree.focused = false;
         }
         if let Some(err) = &self.error {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(format!("{}  {err}", I::WARNING)).color(p.danger));
-            });
+            widgets::error_state(ui, &p, "Can't open this folder", err, None);
             return;
         }
         // Files dragged in from another program: Ctrl or Shift over the empty
@@ -1151,24 +1148,17 @@ impl Browser {
         if self.items.is_empty() {
             if !self.loading && self.filters_on() && !self.entries.is_empty() {
                 // Every file is hidden by a filter: say so, with the way back.
-                let h = ui.available_height();
-                ui.vertical_centered(|ui| {
-                    ui.add_space((h / 2.0 - 40.0).max(0.0));
-                    ui.label(RichText::new(format!("{}  No files match the filters", I::FUNNEL)).color(p.muted));
-                    ui.add_space(space::M);
-                    if ui.button("Clear filters").on_hover_text("Show every file in the folder again").clicked() {
-                        self.clear_filters();
-                    }
-                });
+                let body = "Every file in this folder is hidden by the filters.";
+                if widgets::empty_state(ui, &p, I::FUNNEL, "No files match the filters", body, Some("Clear filters")).is_some_and(|r| r.on_hover_text("Show every file in the folder again").clicked()) {
+                    self.clear_filters();
+                }
                 return;
             }
-            ui.centered_and_justified(|ui| {
-                if self.loading {
-                    ui.spinner();
-                } else {
-                    ui.label(RichText::new(format!("{}  No images or videos in this folder\n\nDrop files or folders here, or pick a folder on the left.", I::IMAGES)).color(p.muted));
-                }
-            });
+            if self.loading {
+                ui.centered_and_justified(|ui| ui.spinner());
+            } else {
+                widgets::empty_state(ui, &p, I::IMAGES, "No images or videos in this folder", "Drop files or folders here, or pick a folder on the left.", None);
+            }
             return;
         }
         match core.settings.browser_view {
@@ -1572,18 +1562,19 @@ impl Browser {
             return;
         }
         let painter = ui.painter();
-        // One selected style (soft accent fill + 2 pt accent ring), a lighter hover,
-        // and a thin text-colored ring 2 pt outside the card for the keyboard focus
+        // One selected style (soft accent fill + 2 pt accent ring), a hover fill,
+        // and the focus ring outside the card once the user moves with the keys
         // (left out when the focused cell is the only selected one: its ring says it).
         let card = rect.shrink(4.0);
         let cr = CornerRadius::same(radius::CARD);
-        let bg = if selected { p.selected_bg } else if hovered { p.hover.gamma_multiply(0.6) } else { Color32::TRANSPARENT };
+        let hover = if p.dark { p.hover.gamma_multiply(0.6) } else { p.hover };
+        let bg = if selected { p.selected_bg } else if hovered { hover } else { Color32::TRANSPARENT };
         painter.rect_filled(card, cr, bg);
         if selected {
-            painter.rect_stroke(card, cr, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            painter.rect_stroke(card, cr, Stroke::new(2.0, p.accent_text), egui::StrokeKind::Inside);
         }
-        if focused && !(selected && sole_selection) {
-            painter.rect_stroke(card.expand(2.0), CornerRadius::same(radius::CARD + 2), Stroke::new(1.0, p.text.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+        if focused && !(selected && sole_selection) && widgets::keyboard_focus_visible(ui.ctx()) {
+            widgets::paint_focus_ring(painter, card, radius::CARD, p);
         }
         // A cut file (Ctrl+X) is drawn faded until it is pasted, as in Explorer.
         let mut faded = painter.clone();
@@ -1630,18 +1621,23 @@ impl Browser {
                         let s = cap_upscale((ts / tsz.x).min(ts / tsz.y), tsz, t.source_dims);
                         let r = Rect::from_center_size(img_area.center(), tsz * s);
                         pic = r;
-                        // Subtle drop shadow makes thumbnails pop off the background.
-                        painter.rect_filled(r.translate(Vec2::new(0.0, 2.0)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(if p.dark { 90 } else { 30 }));
-                        let mut mesh = egui::Mesh::with_texture(t.tex.id());
-                        mesh.add_rect_with_uv(r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        painter.add(egui::Shape::mesh(mesh));
+                        // Fades in over the skeleton, rounded, on a soft shadow.
+                        let alpha = fade_in(ui.ctx(), t.ready_at);
+                        if alpha < 1.0 {
+                            paint_skeleton(painter, img_area, ts, 1.0 - alpha, ui.input(|i| i.time), p);
+                        }
+                        let tcr = CornerRadius::same(THUMB_RADIUS);
+                        let shadow = egui::Shadow { offset: [0, 2], blur: 6, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }).gamma_multiply(alpha) };
+                        painter.add(shadow.as_shape(r, tcr));
+                        painter.add(egui::epaint::RectShape::filled(r, tcr, Color32::WHITE.gamma_multiply(alpha)).with_texture(t.tex.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
                         if entry.kind == EntryKind::Video {
                             painter.circle_filled(r.center(), 16.0, Color32::from_black_alpha(140));
                             painter.text(r.center() + Vec2::new(1.5, 0.0), Align2::CENTER_CENTER, I::PLAY, super::theme::icon_fill(16.0), Color32::WHITE);
                         }
                     }
                     Thumb::Pending => {
-                        painter.rect_filled(img_area.shrink(ts * 0.18), CornerRadius::same(6), if p.dark { Color32::from_white_alpha(6) } else { Color32::from_black_alpha(8) });
+                        paint_skeleton(painter, img_area, ts, 1.0, ui.input(|i| i.time), p);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     Thumb::Failed => {
                         let icon = if entry.kind == EntryKind::Video { I::FILM_STRIP } else { I::IMAGE_BROKEN };
@@ -2267,6 +2263,36 @@ fn count_text(files: usize, folders: usize, total_files: usize, filtered: bool) 
 
 /// True when a mouse button went down inside `rect` this frame, on `ui`'s own
 /// layer (not on a window or menu above it).
+/// Corner radius of the pictures in the grid.
+const THUMB_RADIUS: u8 = 4;
+/// How long a thumbnail takes to fade in once it is ready.
+const FADE_MS: f32 = 180.0;
+
+/// Opacity of a thumbnail `ms` milliseconds after it was ready (eased).
+fn fade_alpha(ms: f32) -> f32 {
+    let t = (ms / FADE_MS).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// [`fade_alpha`] for a texture uploaded at `ready_at`; asks for the next frame until it is opaque.
+fn fade_in(ctx: &egui::Context, ready_at: std::time::Instant) -> f32 {
+    let a = fade_alpha(ready_at.elapsed().as_secs_f32() * 1000.0);
+    if a < 1.0 {
+        ctx.request_repaint();
+    }
+    a
+}
+
+/// Placeholder of a thumbnail on its way: a rounded 4:3 card that slowly
+/// pulses between the recessed and hover fills, at `opacity`.
+fn paint_skeleton(painter: &egui::Painter, img_area: Rect, ts: f32, opacity: f32, time: f64, p: &Palette) {
+    let w = ts * 0.86;
+    let r = Rect::from_center_size(img_area.center(), Vec2::new(w, w * 0.75));
+    let pulse = 0.5 + 0.5 * (time * std::f64::consts::TAU / 1.6).sin() as f32;
+    let base = theme::mix(p.faint_bg, p.hover, 0.55);
+    painter.rect_filled(r, CornerRadius::same(THUMB_RADIUS), theme::mix(base, p.hover, pulse * 0.6).gamma_multiply(opacity));
+}
+
 fn pressed_in(ui: &Ui, rect: Rect) -> bool {
     ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| rect.contains(p))) && super::pointer_on_layer(ui)
 }
@@ -2408,6 +2434,15 @@ mod caption_tests {
 #[cfg(test)]
 mod anchor_tests {
     use super::clamp_anchor;
+
+    #[test]
+    fn thumbnails_fade_in_over_180_ms() {
+        assert_eq!(fade_alpha(0.0), 0.0);
+        assert!(fade_alpha(90.0) > 0.4 && fade_alpha(90.0) < 0.6);
+        assert_eq!(fade_alpha(180.0), 1.0);
+        assert_eq!(fade_alpha(5000.0), 1.0);
+        assert!(fade_alpha(40.0) < fade_alpha(120.0));
+    }
 
     #[test]
     fn tiny_thumbnails_are_not_blown_up() {

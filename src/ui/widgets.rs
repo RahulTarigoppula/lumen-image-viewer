@@ -18,6 +18,8 @@
 //! | Menu rows | [`menu_item`], [`menu_toggle`], [`menu_check`], [`submenu`] |
 //! | Shortcuts | [`keycap`], [`shortcut_keys`], [`paint_shortcut_keys`] |
 //! | Section label | [`section_title`] |
+//! | Keyboard focus ring | [`focus_ring`], [`focus_ring_circle`], [`paint_focus_ring`] |
+//! | Empty folder, no results, errors | [`empty_state`], [`error_state`] |
 //! | Notifications | [`Toasts`] |
 //!
 //! One rule for the background: a [`modal`] blocks the app until answered and dims
@@ -30,6 +32,122 @@ use egui::emath::Numeric;
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetText};
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
+
+// ====================================================================== focus
+
+/// Keys that move the keyboard focus (or the browser's focused cell).
+fn is_nav_key(k: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(k, Tab | ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Home | End | PageUp | PageDown)
+}
+
+/// Whether focus rings show next: on after a navigation key, off after any
+/// pointer press (a click never shows one).
+fn keyboard_focus_next(was: bool, nav_key: bool, pointer_pressed: bool) -> bool {
+    !pointer_pressed && (was || nav_key)
+}
+
+fn keyboard_focus_id() -> Id {
+    Id::new("lumen-keyboard-focus")
+}
+
+/// True when the keyboard focus should be drawn: after Tab / arrow-key
+/// navigation, until the next mouse press. Cheap; call it every frame.
+pub fn keyboard_focus_visible(ctx: &egui::Context) -> bool {
+    let (nav, pointer) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if is_nav_key(*key))), i.pointer.any_pressed()));
+    ctx.data_mut(|d| {
+        let v = d.get_temp_mut_or(keyboard_focus_id(), false);
+        *v = keyboard_focus_next(*v, nav, pointer);
+        *v
+    })
+}
+
+/// Hide focus rings until the next navigation key (a folder was opened: the
+/// focus there was not moved by the user).
+pub fn clear_keyboard_focus(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), false));
+}
+
+/// THE focus ring around `rect` (corner radius `corner`): [`theme::focus_ring`]
+/// drawn [`theme::FOCUS_GAP`] outside it.
+pub fn paint_focus_ring(painter: &egui::Painter, rect: Rect, corner: u8, p: &Palette) {
+    let s = theme::focus_ring(p);
+    let out = theme::FOCUS_GAP + s.width;
+    painter.rect_stroke(rect.expand(out), CornerRadius::same(corner.saturating_add(out as u8)), s, StrokeKind::Inside);
+}
+
+/// Draw the focus ring around `rect` when `resp` has the focus and the user is
+/// navigating with the keyboard.
+pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, corner: u8) {
+    if keyboard_focus_visible(ui.ctx()) && resp.has_focus() {
+        paint_focus_ring(ui.painter(), rect, corner, &theme::palette(ui.ctx()));
+    }
+}
+
+/// [`focus_ring`] for a round control of radius `r` centered on `c`.
+pub fn focus_ring_circle(ui: &Ui, resp: &Response, c: Pos2, r: f32) {
+    if keyboard_focus_visible(ui.ctx()) && resp.has_focus() {
+        let s = theme::focus_ring(&theme::palette(ui.ctx()));
+        ui.painter().circle_stroke(c, r + theme::FOCUS_GAP + s.width / 2.0, s);
+    }
+}
+
+// ====================================================================== empty states
+
+/// A centered empty state in the space left in `ui`: a 48 pt faint icon, a
+/// 15 pt semibold title, a muted body (at most 360 wide) and an optional
+/// button, whose response is returned.
+pub fn empty_state(ui: &mut Ui, p: &Palette, icon: &str, title: &str, body: &str, action: Option<&str>) -> Option<Response> {
+    state_block(ui, p, icon, p.faint, title, body, action)
+}
+
+/// [`empty_state`] for an error: a warning icon in the danger color.
+pub fn error_state(ui: &mut Ui, p: &Palette, title: &str, body: &str, action: Option<&str>) -> Option<Response> {
+    state_block(ui, p, I::WARNING, p.danger, title, body, action)
+}
+
+fn state_block(ui: &mut Ui, p: &Palette, icon: &str, icon_color: Color32, title: &str, body: &str, action: Option<&str>) -> Option<Response> {
+    let area = ui.available_rect_before_wrap();
+    let wrap = (area.width() - 2.0 * theme::space::XXL).clamp(80.0, 360.0);
+    let centered = |t: &str, font: FontId, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple(t.to_string(), font, color, wrap);
+        job.halign = Align::Center;
+        ui.painter().layout_job(job)
+    };
+    let title_g = centered(title, text::title(), p.text);
+    let body_g = (!body.is_empty()).then(|| centered(body, text::body(), p.muted));
+    let (icon_h, gap) = (48.0, theme::space::L);
+    let mut h = icon_h + gap + title_g.size().y;
+    if let Some(g) = &body_g {
+        h += theme::space::XS + g.size().y;
+    }
+    if action.is_some() {
+        h += theme::space::XL + size::CONTROL;
+    }
+    // A little above the middle reads as centered.
+    let cx = area.center().x;
+    let mut y = area.min.y + ((area.height() - h) * 0.45).max(theme::space::L);
+    let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    painter.text(Pos2::new(cx, y + icon_h / 2.0), Align2::CENTER_CENTER, icon, FontId::proportional(icon_h), icon_color);
+    y += icon_h + gap;
+    let th = title_g.size().y;
+    painter.galley(Pos2::new(cx, y), title_g, p.text);
+    y += th;
+    if let Some(g) = body_g {
+        y += theme::space::XS;
+        let bh = g.size().y;
+        painter.galley(Pos2::new(cx, y), g, p.muted);
+        y += bh;
+    }
+    let resp = action.map(|a| {
+        y += theme::space::XL;
+        let w = ui.painter().layout_no_wrap(a.to_string(), text::body(), p.text).size().x + 2.0 * ui.spacing().button_padding.x;
+        let r = Rect::from_center_size(Pos2::new(cx, y + size::CONTROL / 2.0), Vec2::new(w.max(80.0), size::CONTROL));
+        ui.put(r, egui::Button::new(button_text(a)).min_size(r.size()))
+    });
+    ui.advance_cursor_after_rect(area);
+    resp
+}
 
 // ====================================================================== buttons
 
@@ -62,9 +180,7 @@ pub fn icon_button_sized(ui: &mut Ui, icon: &str, tip: &str, selected: bool, siz
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(font), fg);
-        if resp.has_focus() {
-            ui.painter().rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, vis.text_color()), StrokeKind::Inside);
-        }
+        focus_ring(ui, &resp, rect, radius::CONTROL);
     }
     if !tip.is_empty() {
         resp.on_hover_text(tip)
@@ -105,9 +221,7 @@ pub fn labeled_icon_button(ui: &mut Ui, icon: &str, label: &str, tip: &str, sele
         painter.text(egui::pos2(x + size::ICON_TOOLBAR / 2.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(size::ICON_TOOLBAR), fg);
         let g = painter.layout_no_wrap(label.to_string(), text::body(), fg);
         painter.galley(egui::pos2(x + size::ICON_TOOLBAR + 6.0, rect.center().y - g.size().y / 2.0), g, fg);
-        if resp.has_focus() {
-            painter.rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, vis.text_color()), StrokeKind::Inside);
-        }
+        focus_ring(ui, &resp, rect, radius::CONTROL);
     }
     if !tip.is_empty() {
         resp.on_hover_text(tip)
@@ -157,9 +271,7 @@ pub fn labeled_menu_button(ui: &mut Ui, icon: &str, label: &str, tip: &str, open
         let caret_x = lx + g.size().x + 6.0 + size::ICON_CARET / 2.0;
         painter.galley(egui::pos2(lx, rect.center().y - g.size().y / 2.0), g, fg);
         paint_caret(painter, egui::pos2(caret_x, rect.center().y), std::f32::consts::FRAC_PI_2, size::ICON_CARET, if open { fg } else { muted });
-        if resp.has_focus() {
-            painter.rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, vis.text_color()), StrokeKind::Inside);
-        }
+        focus_ring(ui, &resp, rect, radius::CONTROL);
     }
     if !tip.is_empty() {
         resp.on_hover_text(tip)
@@ -360,9 +472,10 @@ fn color_well(ui: &mut Ui, c: &mut Color32, alpha: egui::color_picker::Alpha) ->
         let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
         let ring = if p.dark { Color32::from_white_alpha(if luma < 60.0 { 110 } else { 60 }) } else { Color32::from_black_alpha(if luma > 200.0 { 110 } else { 40 }) };
         painter.rect_stroke(r, cr, Stroke::new(1.0, ring), StrokeKind::Inside);
-        if resp.hovered() || resp.has_focus() {
-            painter.rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, if resp.has_focus() { p.accent } else { p.muted }), StrokeKind::Inside);
+        if resp.hovered() {
+            painter.rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.0, p.muted), StrokeKind::Inside);
         }
+        focus_ring(ui, &resp, rect, radius::CONTROL);
     }
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut changed = false;
@@ -699,9 +812,7 @@ impl<N: Numeric> Slider<'_, N> {
             let shadow = egui::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 50 }) };
             painter.add(shadow.as_shape(knob, CornerRadius::same(r.round() as u8)));
             painter.circle(c, r, Color32::WHITE, Stroke::new(1.0, if p.dark { Color32::from_black_alpha(60) } else { p.border }));
-            if resp.has_focus() {
-                painter.circle_stroke(c, r + 2.5, Stroke::new(1.5, p.accent));
-            }
+            focus_ring_circle(ui, &resp, c, r);
         }
         let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -808,9 +919,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) ->
             painter.rect_filled(b, cr, if resp.is_pointer_button_down_on() { p.hover } else { Color32::TRANSPARENT });
             painter.rect_stroke(b, cr, Stroke::new(1.5, border), StrokeKind::Inside);
         }
-        if resp.has_focus() {
-            painter.rect_stroke(b.expand(2.5), CornerRadius::same(radius::CONTROL), Stroke::new(1.5, p.accent), StrokeKind::Inside);
-        }
+        focus_ring(ui, &resp, b, radius::SMALL);
         paint_choice_text(ui, rect, galley, &p);
     }
     resp
@@ -835,9 +944,7 @@ pub fn radio(ui: &mut Ui, selected: bool, text: impl Into<WidgetText>) -> Respon
             let border = if resp.hovered() { p.text } else { p.muted };
             painter.circle(c, 7.25, if resp.is_pointer_button_down_on() { p.hover } else { Color32::TRANSPARENT }, Stroke::new(1.5, border));
         }
-        if resp.has_focus() {
-            painter.circle_stroke(c, 10.5, Stroke::new(1.5, p.accent));
-        }
+        focus_ring_circle(ui, &resp, c, 8.0);
         paint_choice_text(ui, rect, galley, &p);
     }
     resp
@@ -884,9 +991,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
             *selected = i;
             changed = true;
         }
-        if resp.has_focus() {
-            ui.painter().rect_stroke(r, CornerRadius::same(radius::SMALL), Stroke::new(1.5, p.accent), StrokeKind::Inside);
-        }
+        focus_ring(ui, &resp, r, radius::SMALL);
     }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -1794,6 +1899,20 @@ pub fn navigator(ui: &mut Ui, id: Id, rect: Rect, tex: egui::TextureId, shown: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_rings_follow_the_keyboard_not_the_mouse() {
+        // Nothing shows until a navigation key is pressed.
+        assert!(!keyboard_focus_next(false, false, false));
+        assert!(keyboard_focus_next(false, true, false));
+        // It stays on while the user keeps to the keyboard...
+        assert!(keyboard_focus_next(true, false, false));
+        // ...and goes with the next click, even with a key in the same frame.
+        assert!(!keyboard_focus_next(true, false, true));
+        assert!(!keyboard_focus_next(false, true, true));
+        assert!(is_nav_key(egui::Key::Tab) && is_nav_key(egui::Key::ArrowDown));
+        assert!(!is_nav_key(egui::Key::Enter) && !is_nav_key(egui::Key::A));
+    }
 
     #[test]
     fn shortcut_splitting() {

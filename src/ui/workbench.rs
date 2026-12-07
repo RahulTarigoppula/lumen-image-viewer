@@ -1016,7 +1016,7 @@ impl WorkbenchUi {
         let p = core.pal;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width() - 6.0);
-            widgets::section_title(ui, &p, "DEVICES");
+            widgets::section_title(ui, &p, "Devices");
             let tally = self.ws.project.tally();
             let reference = self.ws.project.reference.clone();
             let mut new_ref: Option<Option<String>> = None;
@@ -1058,7 +1058,7 @@ impl WorkbenchUi {
             if let (Some(prev), Some(d)) = (&self.prev, rounds) {
                 ui.add_space(6.0);
                 let pname = if prev.project.name.is_empty() { "previous round".to_string() } else { prev.project.name.clone() };
-                widgets::section_title(ui, &p, &format!("SINCE {}", pname.to_uppercase()));
+                widgets::section_title(ui, &p, &format!("Since {pname}"));
                 ui.label(RichText::new(format!("{} scenes in both rounds", d.shared_scenes)).size(text::SMALL).color(p.faint));
                 for dd in &d.devices {
                     let mut parts: Vec<String> = dd.mean.iter().filter(|(_, v)| v.abs() >= 0.05).map(|(a, v)| format!("{} {:+.1}", short(a), v)).collect();
@@ -1087,7 +1087,7 @@ impl WorkbenchUi {
                 }
             }
             ui.add_space(6.0);
-            widgets::section_title(ui, &p, "COMPLETENESS");
+            widgets::section_title(ui, &p, "Completeness");
             let missing = self.ws.project.missing();
             let dups = self.ws.project.duplicates();
             if missing.is_empty() && dups.is_empty() {
@@ -1109,7 +1109,7 @@ impl WorkbenchUi {
             }
             if !self.ws.project.votes.is_empty() {
                 ui.add_space(6.0);
-                widgets::section_title(ui, &p, "BLIND TEST RANKING");
+                widgets::section_title(ui, &p, "Blind test ranking");
                 for r in self.ranking().into_iter().filter(|r| r.votes > 0) {
                     let color = rgb(self.ws.project.device_color(&r.device));
                     ui.horizontal(|ui| {
@@ -1125,7 +1125,7 @@ impl WorkbenchUi {
             let ids = self.ws.project.measured_ids();
             if !ids.is_empty() {
                 ui.add_space(6.0);
-                widgets::section_title(ui, &p, "MEASURED (MEAN OVER SCENES)");
+                widgets::section_title(ui, &p, "Measured (mean over scenes)");
                 let means = self.ws.project.measure_means();
                 // A table: one column per device (its color on top), the unit
                 // in the row name, the numbers right-aligned in equal columns,
@@ -1199,7 +1199,7 @@ impl WorkbenchUi {
             }
             if let Some(path) = self.last_export.clone() {
                 ui.add_space(8.0);
-                widgets::section_title(ui, &p, "LAST REPORT");
+                widgets::section_title(ui, &p, "Last report");
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 ui.add(egui::Label::new(RichText::new(name).size(text::SMALL).color(p.muted)).truncate());
                 ui.horizontal(|ui| {
@@ -1446,10 +1446,10 @@ impl WorkbenchUi {
             let p = core.pal;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 8.0);
-                widgets::section_title(ui, &p, "PROJECT");
+                widgets::section_title(ui, &p, "Project");
                 changed |= ui.add(egui::TextEdit::singleline(&mut self.ws.project.name).hint_text("Project name").desired_width(ui.available_width())).on_hover_text("Shown in the title and on the report's title page").changed();
                 ui.label(RichText::new(self.ws.file().display().to_string()).size(text::SMALL).color(p.faint));
-                widgets::section_title(ui, &p, "DEVICES");
+                widgets::section_title(ui, &p, "Devices");
                 ui.label(RichText::new("Rename a device for the panes and reports; the folder or file names stay as they are.").size(text::SMALL).color(p.muted));
                 for d in &mut self.ws.project.devices {
                     ui.horizontal(|ui| {
@@ -1457,7 +1457,7 @@ impl WorkbenchUi {
                         changed |= ui.add(egui::TextEdit::singleline(&mut d.alias).hint_text(d.name.clone()).desired_width(ui.available_width())).on_hover_text("Display name, e.g. \"Galaxy A56 (build 41)\"").changed();
                     });
                 }
-                widgets::section_title(ui, &p, "SCORES");
+                widgets::section_title(ui, &p, "Scores");
                 let mut scale = self.ws.project.scale;
                 if widgets::segmented_value(ui, &mut scale, &[(Scale::Absolute5, "1 to 5 per device"), (Scale::Relative3, "-3 to +3 vs reference")]) {
                     self.ws.project.scale = scale;
@@ -1484,14 +1484,14 @@ impl WorkbenchUi {
                     self.ws.project.attributes.push(format!("Attribute {}", self.ws.project.attributes.len() + 1));
                     changed = true;
                 }
-                widgets::section_title(ui, &p, "CAPTURES");
+                widgets::section_title(ui, &p, "Captures");
                 ui.label(RichText::new("Added or renamed files? Find devices and scenes again; scores and comments are kept for scenes with the same name.").size(text::SMALL).color(p.muted));
                 let finding = self.detecting.is_some();
                 let label = if finding { format!("{}  Finding devices and scenes...", I::SPINNER) } else { format!("{}  Find devices and scenes again", I::ARROW_CLOCKWISE) };
                 if ui.add_enabled_ui(!finding, |ui| widgets::secondary_button(ui, &label)).inner.clicked() {
                     redetect = true;
                 }
-                widgets::section_title(ui, &p, "PREVIOUS ROUND");
+                widgets::section_title(ui, &p, "Previous round");
                 ui.label(RichText::new("Pick the project of the previous round (another folder with a lumen-project.json) to see which scores went up or down, scene by scene.").size(text::SMALL).color(p.muted));
                 ui.horizontal(|ui| {
                     let current = self.prev.as_ref().map(|w| w.root.display().to_string()).unwrap_or_else(|| "None".into());
@@ -1505,7 +1505,7 @@ impl WorkbenchUi {
                         clear_prev = true;
                     }
                 });
-                widgets::section_title(ui, &p, "ARTIFACT TAGS");
+                widgets::section_title(ui, &p, "Artifact tags");
                 let names: Vec<&str> = ARTIFACT_TAGS.iter().map(|(n, _)| *n).collect();
                 ui.label(RichText::new(names.join(", ")).size(text::SMALL).color(p.muted));
             });

@@ -25,6 +25,7 @@ pub struct Palette {
     pub border: Color32,
     pub text: Color32,
     pub muted: Color32,
+    /// Captions and hints: at least 4.5:1 on every background up to `hover`.
     pub faint: Color32,
     /// The user's accent color, for rings, carets, progress and slider fills.
     pub accent: Color32,
@@ -77,6 +78,23 @@ fn darken(c: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
+/// WCAG contrast ratio of two opaque colors.
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `c`, darkened in small steps until it reaches 4.5:1 on the light `bg`.
+fn readable_on(c: Color32, bg: Color32) -> Color32 {
+    let mut out = c;
+    let mut t = 0.0;
+    while contrast(out, bg) < 4.5 && t < 0.9 {
+        t += 0.05;
+        out = darken(c, t);
+    }
+    out
+}
+
 /// Colors of the compared images A, B, C and D (pane badges, plot lines,
 /// metadata columns) in image compare, video compare and the Analysis panel.
 /// Fixed, not the user's accent: an orange, green or purple accent would
@@ -104,7 +122,7 @@ impl Palette {
                 border: Color32::from_rgb(44, 47, 54),
                 text: Color32::from_rgb(230, 232, 236),
                 muted: Color32::from_rgb(150, 156, 166),
-                faint: Color32::from_rgb(120, 126, 137),
+                faint: Color32::from_rgb(143, 149, 160),
                 accent,
                 accent_soft: selected_bg,
                 accent_fill: accent,
@@ -133,12 +151,12 @@ impl Palette {
                 border: Color32::from_rgb(208, 212, 220),
                 text: Color32::from_rgb(28, 30, 34),
                 muted: Color32::from_rgb(96, 102, 112),
-                faint: Color32::from_rgb(112, 118, 128),
+                faint: Color32::from_rgb(98, 104, 114),
                 accent,
                 accent_soft: selected_bg,
                 accent_fill: fill,
                 on_accent: text_on(fill),
-                accent_text: if luminance(accent) > 0.3 { darken(accent, 0.35) } else { accent },
+                accent_text: readable_on(if luminance(accent) > 0.3 { darken(accent, 0.35) } else { accent }, Color32::from_rgb(250, 250, 251)),
                 selected_bg,
                 danger: Color32::from_rgb(214, 64, 64),
                 danger_fill: Color32::from_rgb(196, 43, 28),
@@ -278,6 +296,16 @@ pub fn popover_shadow(p: &Palette) -> Shadow {
 pub fn window_shadow(p: &Palette) -> Shadow {
     Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(if p.dark { 150 } else { 40 }) }
 }
+
+/// The keyboard focus ring: 2 pt in the accent text color, drawn
+/// [`FOCUS_GAP`] outside the focused control. Show it only after keyboard
+/// navigation (see `widgets::keyboard_focus_visible`).
+pub fn focus_ring(p: &Palette) -> Stroke {
+    Stroke::new(2.0, p.accent_text)
+}
+
+/// Gap between a control and its [`focus_ring`].
+pub const FOCUS_GAP: f32 = 2.0;
 
 /// Backdrop behind modals and the command palette.
 pub fn scrim(p: &Palette) -> Color32 {
@@ -509,11 +537,6 @@ pub fn apply(ctx: &egui::Context, p: &Palette, scale: f32) {
 mod tests {
     use super::*;
 
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
     #[test]
     fn primary_buttons_are_readable_for_every_accent() {
         for rgb in [[86, 156, 255], [45, 190, 180], [76, 194, 128], [236, 180, 70], [255, 140, 66], [240, 98, 98], [236, 98, 170], [160, 120, 255], [140, 150, 165], [20, 20, 120], [250, 250, 250]] {
@@ -528,9 +551,29 @@ mod tests {
     fn faint_text_is_readable() {
         for dark in [true, false] {
             let p = Palette::new(dark, [86, 156, 255]);
-            assert!(contrast(p.faint, p.panel) >= 4.0, "dark={dark}");
+            for bg in [p.bg, p.panel, p.raised, p.faint_bg, p.hover] {
+                assert!(contrast(p.faint, bg) >= 4.5, "dark={dark} bg={bg:?}");
+            }
             assert!(contrast(Color32::WHITE, p.danger_fill) >= 4.5, "dark={dark}");
         }
+    }
+
+    #[test]
+    fn faint_stays_quieter_than_muted() {
+        for dark in [true, false] {
+            let p = Palette::new(dark, [86, 156, 255]);
+            assert!(contrast(p.faint, p.panel) < contrast(p.muted, p.panel), "dark={dark}");
+        }
+    }
+
+    #[test]
+    fn light_selection_ring_and_hover_are_visible() {
+        for rgb in [[86, 156, 255], [45, 190, 180], [76, 194, 128], [236, 180, 70], [255, 140, 66], [240, 98, 98], [236, 98, 170], [160, 120, 255]] {
+            let p = Palette::new(false, rgb);
+            assert!(contrast(p.accent_text, p.panel) >= 4.5, "{rgb:?}");
+        }
+        let p = Palette::new(false, [86, 156, 255]);
+        assert!(contrast(p.hover, p.panel) > 1.1);
     }
 
     #[test]

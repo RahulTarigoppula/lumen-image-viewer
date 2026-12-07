@@ -350,9 +350,12 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, c
         };
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(radius::CONTROL), bg);
-        if resp.has_focus() {
-            painter.rect_stroke(rect, CornerRadius::same(radius::CONTROL), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        if selected {
+            // The Windows 11 selection pill at the left edge.
+            let pill = Rect::from_center_size(egui::pos2(rect.left() + 1.5, rect.center().y), Vec2::new(3.0, 16.0));
+            painter.rect_filled(pill, CornerRadius::same(2), p.accent_text);
         }
+        widgets::focus_ring(ui, &resp, rect, radius::CONTROL);
         let icon_color = if selected { p.accent_text } else { p.muted };
         if compact {
             painter.text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(16.0), icon_color);
@@ -478,9 +481,7 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
         if t < 1.0 {
             painter.rect_stroke(rect, cr, Stroke::new(1.0, off_border.gamma_multiply(1.0 - t)), StrokeKind::Inside);
         }
-        if resp.has_focus() {
-            painter.rect_stroke(rect.expand(3.0), CornerRadius::same(r as u8 + 3), Stroke::new(1.5, p.accent), StrokeKind::Inside);
-        }
+        widgets::focus_ring(ui, &resp, rect, r as u8);
         let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
         let knob = mix(off_border, p.on_accent, t);
         let kr = if resp.is_pointer_button_down_on() { r - 4.0 } else if hovered { r - 4.5 } else { r - 5.0 };
@@ -536,9 +537,7 @@ pub(crate) fn swatch(ui: &mut Ui, p: &Palette, color: [u8; 3], selected: bool, t
         } else if resp.hovered() {
             painter.circle_stroke(center, 11.0, Stroke::new(1.0, p.muted));
         }
-        if resp.has_focus() && !selected {
-            painter.circle_stroke(center, 11.0, Stroke::new(1.5, p.accent));
-        }
+        widgets::focus_ring_circle(ui, &resp, center, 11.0);
     }
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -569,9 +568,10 @@ pub(crate) fn custom_swatch(ui: &mut Ui, p: &Palette, value: &mut [u8; 3], prese
         painter.text(c, Align2::CENTER_CENTER, I::EYEDROPPER, FontId::proportional(size::ICON_CARET), glyph);
         if custom {
             painter.circle_stroke(c, 11.0, Stroke::new(2.0, p.accent));
-        } else if resp.hovered() || resp.has_focus() {
+        } else if resp.hovered() {
             painter.circle_stroke(c, 11.0, Stroke::new(1.0, p.muted));
         }
+        widgets::focus_ring_circle(ui, &resp, c, 11.0);
     }
     let resp = resp.on_hover_text("Custom color").on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut changed = false;
@@ -609,8 +609,9 @@ fn key_button(ui: &mut Ui, p: &Palette, keys: Option<&str>, conflict: bool, size
             }
             Some(k) => {
                 if resp.hovered() || resp.has_focus() {
-                    painter.rect(rect, cr, p.hover, Stroke::new(1.0, if resp.has_focus() { p.accent } else { p.border }), StrokeKind::Inside);
+                    painter.rect(rect, cr, p.hover, Stroke::new(1.0, p.border), StrokeKind::Inside);
                 }
+                widgets::focus_ring(ui, &resp, rect, radius::CONTROL);
                 if conflict {
                     painter.rect_stroke(rect, cr, Stroke::new(1.0, p.warn), StrokeKind::Inside);
                 }
