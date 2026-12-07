@@ -36,7 +36,8 @@ impl LoadedImage {
 
 pub enum LoadState {
     Loading,
-    Preview(Arc<image::RgbaImage>),
+    /// A quick scaled-down decode, ready for upload.
+    Preview(Arc<egui::ColorImage>),
     Ready(Arc<LoadedImage>),
     Failed(String),
 }
@@ -56,7 +57,7 @@ struct Job {
 }
 
 enum Msg {
-    Preview(PathBuf, u64, image::RgbaImage),
+    Preview(PathBuf, u64, egui::ColorImage),
     /// The decoded image; true when more pages follow (`Pages`).
     Done(PathBuf, u64, Result<LoadedImage, String>, bool),
     /// All pages of a multi-page TIFF whose first page came with `Done`
@@ -404,6 +405,13 @@ fn worker(q: Arc<Queue>, tx: Sender<Msg>, ctx: egui::Context, opts: Arc<Mutex<De
     }
 }
 
+/// Whether to try a quick scaled preview before the full decode. Any JPEG:
+/// `decode_preview` refuses cheaply when the decoder cannot scale it down by
+/// 2x or more. Other formats only when the file is big.
+fn wants_preview(path: &Path, file_size: u64) -> bool {
+    crate::formats::is_jpeg_ext(&crate::formats::ext_of(path)) || file_size > 6 << 20
+}
+
 /// Decode one job. None when it was cancelled (nobody wants the result).
 fn run_job(job: Job, opts: &Mutex<DecodeOptions>, tx: &Sender<Msg>, ctx: &egui::Context) -> Option<Msg> {
     let wanted = || !job.cancel.load(Ordering::Relaxed);
@@ -413,12 +421,16 @@ fn run_job(job: Job, opts: &Mutex<DecodeOptions>, tx: &Sender<Msg>, ctx: &egui::
     let started = Instant::now();
     let meta = std::fs::metadata(&job.path).ok();
     let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    // Instant low-res first paint for big files on screen, where that is much
-    // cheaper than the full decode (otherwise it would only delay it).
+    // Instant low-res first paint for the image on screen, where that is much
+    // cheaper than the full decode (otherwise it would only delay it). JPEGs
+    // always ask: the scaled decode itself refuses unless it can skip at least
+    // half the pixels, so the pixel size decides, not the file size.
     if let Some(side) = job.preview_side {
-        if file_size > 6 << 20 {
+        if wants_preview(&job.path, file_size) {
             if let Some(prev) = decode::decode_preview(&job.path, side) {
-                let _ = tx.send(Msg::Preview(job.path.clone(), job.generation, prev));
+                // Converted here so the UI thread only uploads it.
+                let ci = crate::ui::safe::color_image(ctx, &prev);
+                let _ = tx.send(Msg::Preview(job.path.clone(), job.generation, ci));
                 ctx.request_repaint();
             }
             if !wanted() {
@@ -552,6 +564,15 @@ mod tests {
         // Kept loads are left alone.
         l.retain_queued(std::slice::from_ref(&b));
         assert!(matches!(l.state(&b), Some(LoadState::Loading)));
+    }
+
+    #[test]
+    fn jpegs_always_try_the_quick_preview() {
+        let p = |n: &str| PathBuf::from(format!("Z:/lumen-test/{n}"));
+        assert!(wants_preview(&p("phone.jpg"), 3 << 20));
+        assert!(wants_preview(&p("PHONE.JPEG"), 1 << 20));
+        assert!(!wants_preview(&p("small.tif"), 3 << 20));
+        assert!(wants_preview(&p("big.tif"), 40 << 20));
     }
 
     #[test]
