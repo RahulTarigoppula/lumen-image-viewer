@@ -2261,8 +2261,6 @@ fn count_text(files: usize, folders: usize, total_files: usize, filtered: bool) 
     }
 }
 
-/// True when a mouse button went down inside `rect` this frame, on `ui`'s own
-/// layer (not on a window or menu above it).
 /// Corner radius of the pictures in the grid.
 const THUMB_RADIUS: u8 = 4;
 /// How long a thumbnail takes to fade in once it is ready.
@@ -2293,6 +2291,8 @@ fn paint_skeleton(painter: &egui::Painter, img_area: Rect, ts: f32, opacity: f32
     painter.rect_filled(r, CornerRadius::same(THUMB_RADIUS), theme::mix(base, p.hover, pulse * 0.6).gamma_multiply(opacity));
 }
 
+/// True when a mouse button went down inside `rect` this frame, on `ui`'s own
+/// layer (not on a window or menu above it).
 fn pressed_in(ui: &Ui, rect: Rect) -> bool {
     ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| rect.contains(p))) && super::pointer_on_layer(ui)
 }
@@ -2437,6 +2437,7 @@ mod anchor_tests {
 
     #[test]
     fn thumbnails_fade_in_over_180_ms() {
+        use super::fade_alpha;
         assert_eq!(fade_alpha(0.0), 0.0);
         assert!(fade_alpha(90.0) > 0.4 && fade_alpha(90.0) < 0.6);
         assert_eq!(fade_alpha(180.0), 1.0);
