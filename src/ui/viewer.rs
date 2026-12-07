@@ -1139,7 +1139,7 @@ impl Viewer {
             if has_alpha && core.settings.checkerboard_alpha {
                 render::paint_checkerboard(&painter, dest.intersect(view), 10.0, p.dark);
             }
-            let nearest = !core.settings.smooth_zoom_in && self.zoom >= 2.0;
+            let nearest = core.settings.sharp_pixels().applies(false) && self.zoom >= 1.0;
             let mut drawn = false;
             if is_video {
                 if let Some((title, why)) = self.video.unavailable() {
@@ -2041,6 +2041,7 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
         menu_check(ui, Command::ToggleHistogram, "Histogram", self.show_histogram, ev);
         menu_check(ui, Command::TogglePixelValues, "Pixel values", self.show_pixel, ev);
         menu_item(ui, Command::CycleInspect, ev);
+        menu_item(ui, Command::ToggleSharpPixels, ev);
         menu_check(ui, Command::ToggleAnalysis, "Analysis panel", analysis_open, ev);
         menu_item(ui, Command::Slideshow, ev);
         ui.separator();

@@ -20,6 +20,8 @@ use super::review_ui::{self, PaneGeo, ReviewUi};
 use crate::edit::{HistMode, Histogram, HistogramPaint};
 use crate::loader::{LoadState, LoadedImage};
 use crate::render::{self, GpuImage};
+use crate::settings::{CompareSetup, SharpPixels};
+use super::inspect_view::InspectMode;
 use crossbeam_channel::{unbounded, Receiver};
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use image::RgbaImage;
@@ -518,6 +520,32 @@ const MODES: [CmpMode; 3] = [CmpMode::SideBySide, CmpMode::Split, CmpMode::Diffe
 /// How compare starts every time: side by side, zoom & pan linked, same field of view.
 pub const START: (CmpMode, bool, Basis) = (CmpMode::SideBySide, true, Basis::Relative);
 
+/// Most images Compare shows at once.
+pub const MAX_PANES: usize = 4;
+
+/// The notice after N (in Compare or the viewer): sharp or smoothed there
+/// now, and the setting it changed.
+pub fn sharp_pixels_note(m: SharpPixels, compare: bool) -> String {
+    let here = if compare { "in Compare" } else { "in the viewer" };
+    let what = if m.applies(compare) { "Sharp pixels" } else { "Smoothed pixels" };
+    format!("{what} when zoomed in {here} (Settings, Zoom: {})", m.label())
+}
+
+/// Pixels are drawn as sharp squares from 100% up when the setting says so.
+fn sharp_at(m: SharpPixels, z: f32) -> bool {
+    m.applies(true) && z >= 0.999
+}
+
+/// The name a view setup part is saved under in Settings (its variant name).
+fn setup_name<T: std::fmt::Debug>(t: T) -> String {
+    format!("{t:?}")
+}
+
+/// The one of `all` saved as `name`, else `default`.
+fn from_setup_name<T: Copy + std::fmt::Debug>(all: &[T], name: &str, default: T) -> T {
+    all.iter().copied().find(|t| setup_name(*t) == name).unwrap_or(default)
+}
+
 /// What the toolbar shows at its width (see `Compare::bar_plan`).
 #[derive(Debug)]
 struct BarPlan {
@@ -566,6 +594,8 @@ struct Pane {
     /// The file is on a drive without a Recycle Bin (network, removable):
     /// deleting it is permanent.
     no_bin: bool,
+    /// A quick low-resolution preview of a large file while it decodes.
+    preview: Option<GpuImage>,
 }
 
 // ---------------------------------------------------------------- culling
@@ -615,8 +645,36 @@ pub fn pane_at(rects: &[Rect], pos: Pos2) -> Option<usize> {
 }
 
 impl Pane {
+    fn new(path: &std::path::Path) -> Pane {
+        Pane {
+            path: path.to_path_buf(),
+            loaded: None,
+            gpu: None,
+            alt_gpu: None,
+            aligned: None,
+            align: None,
+            showing_aligned: false,
+            error: None,
+            hist: None,
+            hist_rx: None,
+            exif: Default::default(),
+            no_bin: crate::fileops::is_permanent_delete(std::slice::from_ref(&path.to_path_buf())),
+            preview: None,
+        }
+    }
+
     fn dims(&self) -> Option<(u32, u32)> {
         self.gpu.as_ref().map(|g| (g.width, g.height))
+    }
+
+    /// Size of the image itself (not of the aligned view of it).
+    fn image_dims(&self) -> Option<(u32, u32)> {
+        self.loaded.as_ref().map(|l| l.decoded.image.dimensions())
+    }
+
+    /// Loaded or failed: nothing more is coming.
+    fn settled(&self) -> bool {
+        self.loaded.is_some() || self.error.is_some()
     }
 }
 
@@ -723,6 +781,21 @@ pub struct Compare {
     tag_changes: Vec<(String, Vec<(PathBuf, crate::tags::Tag)>)>,
     /// Ctrl+Z with no mark to undo: undo the last tag change.
     undo_tags: bool,
+    /// The next scene's files, decoded at low priority once this scene is
+    /// on screen (the app sets them for a project scene).
+    pub preload: Vec<PathBuf>,
+    /// The zoom came from the previous scene, whose images had these sizes:
+    /// when these images differ in size, the view goes back to fit.
+    carried_dims: Option<Vec<Option<(u32, u32)>>>,
+    /// Align to A was on in the previous scene: align these too once loaded.
+    pending_align: bool,
+    /// Keep the zoom carried from the previous scene after aligning (instead
+    /// of zooming to the field of view the panes share).
+    keep_view: bool,
+    /// "Replace this image..." was chosen on this pane.
+    pick_for: Option<usize>,
+    /// "Open in viewer" was chosen: the app shows this file in the viewer.
+    pub open_in_viewer: Option<PathBuf>,
 }
 
 fn name_of(p: &std::path::Path) -> String {
@@ -814,16 +887,13 @@ fn confidence_word(c: f32) -> &'static str {
 }
 
 impl Compare {
-    pub fn new(paths: Vec<PathBuf>, _core: &Core) -> Self {
-        let paths: Vec<PathBuf> = paths.into_iter().take(4).collect();
-        let panes = paths
-            .iter()
-            .map(|p| Pane { path: p.clone(), loaded: None, gpu: None, alt_gpu: None, aligned: None, align: None, showing_aligned: false, error: None, hist: None, hist_rx: None, exif: Default::default(), no_bin: crate::fileops::is_permanent_delete(std::slice::from_ref(p)) })
-            .collect();
+    pub fn new(paths: Vec<PathBuf>, core: &Core) -> Self {
+        let paths: Vec<PathBuf> = paths.into_iter().take(MAX_PANES).collect();
+        let panes = paths.iter().map(|p| Pane::new(p)).collect();
         let (mode, sync, basis) = START;
         let views = vec![View::fitted(basis); paths.len()];
         let rv = ReviewUi::new(&paths);
-        Compare {
+        let mut c = Compare {
             paths,
             link: None,
             link_requests: Vec::new(),
@@ -863,7 +933,18 @@ impl Compare {
             analysis_was_open: false,
             tag_changes: Vec::new(),
             undo_tags: false,
+            preload: Vec::new(),
+            carried_dims: None,
+            pending_align: false,
+            keep_view: false,
+            pick_for: None,
+            open_in_viewer: None,
+        };
+        // Set up as the last Compare was.
+        if let Some(s) = &core.settings.compare_setup {
+            c.apply_setup(s);
         }
+        c
     }
 
     /// A compare of a workbench project scene: device names on the panes,
@@ -873,6 +954,230 @@ impl Compare {
         c.rv = ReviewUi::new_in(&c.paths, super::review::project_reviews_dir(root), Some(root.to_path_buf()));
         c.link = Some(link);
         c
+    }
+
+    /// The view setup as Settings keeps it. A view mode that needs two
+    /// images stays as `saved` while more are shown.
+    fn setup(&self, saved: Option<&CompareSetup>) -> CompareSetup {
+        let mode = if self.panes.len() == 2 { setup_name(self.mode) } else { saved.map(|s| s.mode.clone()).unwrap_or_else(|| setup_name(CmpMode::SideBySide)) };
+        CompareSetup {
+            mode,
+            arrange: setup_name(self.arrange),
+            sync: self.sync,
+            pixel_basis: self.basis == Basis::Pixel,
+            histograms: self.show_hist,
+            camera_strip: self.show_exif,
+            pixel_values: self.probe,
+            inspect: setup_name(self.inspect),
+        }
+    }
+
+    /// Set the view up as `s` says (an unknown name gives the default).
+    fn apply_setup(&mut self, s: &CompareSetup) {
+        let mode = from_setup_name(&MODES, &s.mode, CmpMode::SideBySide);
+        self.mode = CmpMode::SideBySide;
+        self.set_mode(mode);
+        self.arrange = from_setup_name(&PaneLayout::ALL, &s.arrange, PaneLayout::Auto);
+        self.sync = s.sync;
+        self.set_basis(if s.pixel_basis { Basis::Pixel } else { Basis::Relative });
+        self.show_hist = s.histograms;
+        self.show_exif = s.camera_strip;
+        self.probe = s.pixel_values;
+        self.inspect = from_setup_name(&InspectMode::ALL, &s.inspect, InspectMode::Off);
+    }
+
+    /// Go on from the previous scene's compare with its view: mode, layout,
+    /// overlays, zoom and position (relative to each image), and alignment.
+    pub fn carry_view(&mut self, prev: &Compare) {
+        self.mode = CmpMode::SideBySide;
+        self.set_mode(prev.mode);
+        self.arrange = prev.arrange;
+        self.sync = prev.sync;
+        self.basis = prev.basis;
+        self.show_hist = prev.show_hist;
+        self.show_exif = prev.show_exif;
+        self.probe = prev.probe;
+        self.inspect = prev.inspect;
+        self.hdr_headroom = prev.hdr_headroom;
+        self.split = prev.split;
+        self.amp = prev.amp;
+        let fitted = View::fitted(self.basis);
+        self.views = (0..self.panes.len()).map(|i| prev.views.get(i).or(prev.views.first()).copied().unwrap_or(fitted)).collect();
+        if self.views.iter().any(|v| !v.fit) {
+            self.carried_dims = Some(prev.panes.iter().map(|p| p.image_dims()).collect());
+            self.keep_view = true;
+        }
+        self.pending_align = prev.align_on && self.panes.len() >= 2;
+    }
+
+    /// Back to how Compare starts the first time: side by side, linked,
+    /// fit, nothing over the images. The next Compare starts this way too.
+    fn reset_view(&mut self) {
+        self.apply_setup(&CompareSetup::default());
+        if self.align_on {
+            self.align_on = false;
+            self.show_aligned(false);
+        }
+        self.pending_align = false;
+        self.keep_view = false;
+        self.carried_dims = None;
+        self.profile_mode = false;
+        self.profile = None;
+        self.fit_all();
+    }
+
+    /// One line about the comparison for the dev hook's `state`.
+    pub fn state_text(&self) -> String {
+        let v = self.views.first().map(|v| if v.fit { "fit".to_string() } else { format!("{:.3}@{:.3},{:.3}", v.zoom, v.center.x, v.center.y) }).unwrap_or_default();
+        let files: Vec<String> = self.panes.iter().map(|p| name_of(&p.path)).collect();
+        format!(
+            "panes={} mode={:?} arrange={:?} sync={} basis={:?} hist={} exif={} probe={} inspect={:?} align={} view={v} files={}",
+            self.panes.len(),
+            self.mode,
+            self.arrange,
+            self.sync,
+            self.basis,
+            self.show_hist,
+            self.show_exif,
+            self.probe,
+            self.inspect,
+            self.align_on,
+            files.join("|")
+        )
+    }
+
+    // ------------------------------------------------------------ dropped files
+
+    /// The pane at `pos` that a dropped file would replace; `None` (empty
+    /// space, the toolbar) adds the file as a new pane.
+    fn pane_under(&self, pos: Option<Pos2>) -> Option<usize> {
+        let pos = pos?;
+        let area = self.last_area;
+        if !area.contains(pos) {
+            return None;
+        }
+        if self.pair_mode() {
+            let x = area.min.x + area.width() * if self.mode == CmpMode::Split { self.split } else { 0.5 };
+            return Some(if pos.x < x { 0 } else { 1 });
+        }
+        pane_at(&self.layout(area), pos)
+    }
+
+    /// What dropping `n` files at `pos` would do, for the pointer badge.
+    pub fn drop_hint(&self, pos: Option<Pos2>, n: usize) -> String {
+        if self.blind() {
+            return "Not during a blind test".into();
+        }
+        match self.pane_under(pos) {
+            Some(i) if n <= 1 => format!("Replace {}", LETTERS[i.min(3)]),
+            Some(i) => format!("Replace {}, add the others", LETTERS[i.min(3)]),
+            None if self.panes.len() >= MAX_PANES => format!("Compare shows up to {MAX_PANES} images: drop on one to replace it"),
+            None => "Add to the comparison".into(),
+        }
+    }
+
+    /// Files dropped at `pos`: on a pane the first replaces its image, the
+    /// others (or all, on empty space) are added as panes, up to four.
+    pub fn drop_files(&mut self, files: Vec<PathBuf>, pos: Option<Pos2>, core: &mut Core) {
+        if self.blind() {
+            core.toasts.info("Not during a blind test");
+            return;
+        }
+        let mut images: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file() && crate::formats::is_image_path(p)).collect();
+        if images.is_empty() {
+            core.toasts.info("Only images can be dropped on Compare");
+            return;
+        }
+        images.retain(|p| !self.paths.contains(p));
+        if images.is_empty() {
+            core.toasts.info("These images are in the comparison already");
+            return;
+        }
+        let mut rest = images.into_iter();
+        if let Some(i) = self.pane_under(pos) {
+            if let Some(first) = rest.next() {
+                self.replace_pane(i, first);
+            }
+        }
+        let mut left_out = 0;
+        for p in rest {
+            if !self.add_pane(p) {
+                left_out += 1;
+            }
+        }
+        if left_out > 0 {
+            core.toasts.info(format!("Compare shows up to {MAX_PANES} images: {left_out} not added. Drop an image on a pane to replace it."));
+        }
+    }
+
+    /// Show `path` in pane `i` instead. What belonged to the old image goes:
+    /// its alignment, review marks, device name and color.
+    fn replace_pane(&mut self, i: usize, path: PathBuf) {
+        if i >= self.panes.len() {
+            return;
+        }
+        self.reset_alignment();
+        self.panes[i] = Pane::new(&path);
+        self.paths[i] = path;
+        if let Some(l) = &mut self.link {
+            if let Some(label) = l.labels.get_mut(i) {
+                label.clear();
+            }
+            if let Some(c) = l.colors.get_mut(i) {
+                let d = Self::badge_color(i);
+                *c = [d.r(), d.g(), d.b()];
+            }
+        }
+        self.rv.set_paths(&self.paths);
+        self.diff = DiffState::default();
+        self.carried_dims = None;
+        self.selected = i;
+    }
+
+    /// Add `path` as a new pane (false when four are shown).
+    fn add_pane(&mut self, path: PathBuf) -> bool {
+        if self.panes.len() >= MAX_PANES {
+            return false;
+        }
+        self.reset_alignment();
+        let i = self.panes.len();
+        self.panes.push(Pane::new(&path));
+        self.paths.push(path);
+        let view = if self.sync { self.views.first().copied().unwrap_or(View::fitted(self.basis)) } else { View::fitted(self.basis) };
+        self.views.push(view);
+        if let Some(l) = &mut self.link {
+            if l.labels.len() == i {
+                l.labels.push(String::new());
+            }
+            if l.colors.len() == i {
+                let d = Self::badge_color(i);
+                l.colors.push([d.r(), d.g(), d.b()]);
+            }
+        }
+        self.rv.set_paths(&self.paths);
+        self.diff = DiffState::default();
+        if self.panes.len() != 2 {
+            self.mode = CmpMode::SideBySide;
+        }
+        true
+    }
+
+    /// "Replace this image...": pick a file for pane `i`.
+    fn pick_replacement(&mut self, i: usize, core: &mut Core) {
+        let Some(old) = self.panes.get(i).map(|p| p.path.clone()) else { return };
+        let exts: Vec<&str> = crate::formats::NATIVE_EXTS.iter().chain(crate::formats::WIC_EXTS.iter()).copied().collect();
+        let mut dlg = rfd::FileDialog::new().set_title(format!("Replace {}", LETTERS[i.min(3)])).add_filter("Images", &exts);
+        if let Some(dir) = old.parent() {
+            dlg = dlg.set_directory(dir);
+        }
+        let Some(path) = crate::devhook::pick_file(dlg) else { return };
+        if !crate::formats::is_image_path(&path) {
+            core.toasts.info("Pick an image");
+        } else if self.paths.contains(&path) {
+            core.toasts.info("That image is in the comparison already");
+        } else {
+            self.replace_pane(i, path);
+        }
     }
 
     /// The metrics table for the report (from the Analysis panel), or `None`.
@@ -1106,7 +1411,10 @@ impl Compare {
                     self.align_job = None;
                     if self.align_on {
                         self.show_aligned(true);
-                        self.pending_fov = common;
+                        // A zoom carried from the previous scene stays.
+                        if !std::mem::take(&mut self.keep_view) {
+                            self.pending_fov = common;
+                        }
                     }
                     let parts: Vec<String> = self
                         .panes
@@ -1165,8 +1473,26 @@ impl Compare {
 
     // ------------------------------------------------------------ loading
 
+    /// The size (physical pixels) a quick preview of a large file is decoded
+    /// at: about one pane of the screen.
+    fn preview_side(&self, ctx: &egui::Context) -> u32 {
+        let ppp = ctx.pixels_per_point();
+        let rects = self.layout(self.last_area);
+        let side = match rects.first() {
+            Some(r) => r.width().max(r.height()),
+            None => {
+                let s = ctx.content_rect().size();
+                s.x.max(s.y) / (self.panes.len().max(1) as f32).sqrt()
+            }
+        };
+        ((side * ppp) as u32).clamp(256, 4096)
+    }
+
     fn update_loading(&mut self, core: &mut Core) {
-        let mut keep = Vec::new();
+        // The panes' images (on screen), then the next scene's: what the
+        // loader keeps and does not evict first.
+        let mut keep: Vec<PathBuf> = self.panes.iter().map(|p| p.path.clone()).collect();
+        let side = self.preview_side(&core.ctx);
         for pane in &mut self.panes {
             if pane.gpu.is_none() && pane.error.is_none() {
                 match core.loader.state(&pane.path) {
@@ -1174,13 +1500,17 @@ impl Compare {
                         if let Some(img) = core.loader.get_ready(&pane.path) {
                             pane.gpu = Some(GpuImage::new(&core.ctx, &format!("cmp:{}", pane.path.display()), img.pyramid.clone()));
                             pane.loaded = Some(img);
+                            pane.preview = None;
                         }
                     }
                     Some(LoadState::Failed(e)) => pane.error = Some(e.clone()),
-                    _ => {
-                        core.loader.request(&pane.path, 0, None);
-                        keep.push(pane.path.clone());
+                    Some(LoadState::Preview(img)) => {
+                        if pane.preview.is_none() {
+                            pane.preview = Some(GpuImage::new(&core.ctx, &format!("cmp-preview:{}", pane.path.display()), vec![img.clone()]));
+                        }
+                        core.loader.request(&pane.path, 0, Some(side));
                     }
+                    _ => core.loader.request(&pane.path, 0, Some(side)),
                 }
             }
             if self.show_hist && pane.hist.is_none() && pane.hist_rx.is_none() {
@@ -1202,8 +1532,25 @@ impl Compare {
                 }
             }
         }
-        if !keep.is_empty() {
-            core.loader.retain_queued(&keep);
+        // Once this scene is on screen: the next one, at low priority.
+        let next: Vec<PathBuf> = self.preload.iter().filter(|p| !self.paths.contains(p)).cloned().collect();
+        if self.panes.iter().all(|p| p.settled()) {
+            for p in &next {
+                core.loader.request(p, 8, None);
+            }
+        }
+        keep.extend(next);
+        core.loader.retain_queued(&keep);
+        // A zoom carried from the previous scene fits images of the same
+        // sizes; for other sizes the view goes back to fit.
+        if self.panes.iter().all(|p| p.settled()) {
+            if let Some(before) = self.carried_dims.take() {
+                let now: Vec<Option<(u32, u32)>> = self.panes.iter().map(|p| p.image_dims()).collect();
+                if before != now {
+                    self.fit_all();
+                    self.keep_view = false;
+                }
+            }
         }
     }
 
@@ -1654,8 +2001,12 @@ impl Compare {
             ToggleHistogram => self.show_hist = !self.show_hist,
             ToggleLink => self.sync = !self.sync,
             SwapAB => self.swap_ab(),
-            AlignToA => self.toggle_alignment(core),
+            AlignToA => {
+                self.keep_view = false;
+                self.toggle_alignment(core);
+            }
             TogglePixelValues => self.probe = !self.probe,
+            ToggleSharpPixels => self.toggle_sharp(core),
             LineProfile => {
                 self.profile_mode = !self.profile_mode;
                 if self.profile_mode {
@@ -1681,6 +2032,13 @@ impl Compare {
             _ => return false,
         }
         true
+    }
+
+    /// N: sharp pixels in Compare on or off (the setting, see `SharpPixels::toggled`).
+    fn toggle_sharp(&mut self, core: &mut Core) {
+        let m = core.settings.sharp_pixels().toggled(true);
+        core.settings.set_sharp_pixels(m);
+        core.toasts.info(sharp_pixels_note(m, true));
     }
 
     /// A command from the command palette or a menu. True when it is one of
@@ -1710,6 +2068,13 @@ impl Compare {
     pub fn ui(&mut self, ui: &mut Ui, core: &mut Core) -> bool {
         let p = core.pal;
         self.update_loading(core);
+        // Align to A was on in the previous scene: align these too.
+        if self.pending_align && self.panes.iter().all(|p| p.settled()) {
+            self.pending_align = false;
+            if self.panes.iter().all(|p| p.loaded.is_some()) && !self.align_on {
+                self.toggle_alignment(core);
+            }
+        }
         self.poll_alignment(core);
         self.update_diff(ui.ctx());
         let ppp = ui.ctx().pixels_per_point();
@@ -1816,6 +2181,17 @@ impl Compare {
         });
         if std::mem::take(&mut self.analyze) {
             core.analysis_request = Some(crate::analysis_ui::PanelRequest::Open);
+        }
+        if let Some(i) = self.pick_for.take() {
+            self.pick_replacement(i, core);
+        }
+        // The next Compare starts the same way (a blind test hides the
+        // camera strip: it does not count).
+        if !self.blind() {
+            let s = self.setup(core.settings.compare_setup.as_ref());
+            if core.settings.compare_setup.as_ref() != Some(&s) {
+                core.settings.compare_setup = Some(s);
+            }
         }
         !self.exit
     }
@@ -2007,6 +2383,24 @@ impl Compare {
             if item(ui, I::TRASH, &self.delete_label(pane), &key_text(Command::Delete)) {
                 self.confirm_delete = Some(pane);
             }
+            ui.separator();
+            let path = self.panes[pane].path.clone();
+            if item(ui, I::SWAP, "Replace this image...", "") {
+                self.pick_for = Some(pane);
+            }
+            let removable = self.panes.len() > 2;
+            let r = ui.add_enabled_ui(removable, |ui| widgets::menu_item(ui, I::X, "Remove this pane", "")).inner;
+            let r = if removable { r } else { r.on_disabled_hover_text("Compare needs two images at least") };
+            if r.clicked() {
+                self.remove_pane(pane);
+                ui.close();
+            }
+            if item(ui, Command::ShowInExplorer.icon(), "Show in folder", "") {
+                crate::fileops::show_in_explorer(&path);
+            }
+            if item(ui, Command::OpenViewer.icon(), "Open in viewer", "") {
+                self.open_in_viewer = Some(path);
+            }
         }
         ui.separator();
         if item(ui, I::ARROW_LEFT, "Back", "Esc") {
@@ -2028,16 +2422,26 @@ impl Compare {
         if pane.loaded.as_ref().is_some_and(|l| l.decoded.has_alpha) && core.settings.checkerboard_alpha {
             render::paint_checkerboard(&painter, dest.intersect(clip), 10.0, p.dark);
         }
-        let nearest = !core.settings.smooth_zoom_in && z >= 2.0;
+        let nearest = sharp_at(core.settings.sharp_pixels(), z);
         if let Some(g) = &mut pane.gpu {
             g.paint(ui.ctx(), &painter, dest, clip, z, nearest, Color32::WHITE);
         }
         Some(z)
     }
 
-    fn placeholder(&self, ui: &Ui, core: &Core, i: usize, rect: Rect) {
+    fn placeholder(&mut self, ui: &Ui, core: &Core, i: usize, rect: Rect) {
         let p = core.pal;
-        let pane = &self.panes[i];
+        let pane = &mut self.panes[i];
+        if let (None, None, Some(g)) = (&pane.error, &pane.gpu, &mut pane.preview) {
+            // The quick preview, fitted, with a small spinner until the image is decoded.
+            let ppp = ui.ctx().pixels_per_point();
+            let d = (g.width, g.height);
+            let z = fit_of(d, rect.size() * ppp);
+            let dest = dest_rect(rect, ppp, d, z, isz(d) * 0.5);
+            g.paint(ui.ctx(), &ui.painter().with_clip_rect(rect), dest, rect, z, false, Color32::WHITE);
+            egui::Spinner::new().size(16.0).paint_at(ui, Rect::from_center_size(rect.right_bottom() - Vec2::splat(22.0), Vec2::splat(16.0)));
+            return;
+        }
         if let Some(err) = &pane.error {
             ui.painter().text(rect.center() - Vec2::new(0.0, 26.0), Align2::CENTER_CENTER, I::IMAGE_BROKEN, FontId::proportional(40.0), p.faint);
             ui.painter().text(rect.center() + Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, name_of(&pane.path), FontId::proportional(14.0), p.text);
@@ -2091,7 +2495,7 @@ impl Compare {
         if link.blind {
             return Some(if i == 0 { "Left".into() } else { "Right".into() });
         }
-        link.labels.get(i).cloned()
+        link.labels.get(i).filter(|l| !l.is_empty()).cloned()
     }
 
     fn pane_color(&self, _core: &Core, i: usize) -> Color32 {
@@ -2695,7 +3099,7 @@ impl Compare {
                     let painter = ui.painter().with_clip_rect(area);
                     // The diff may be computed at a reduced level: scale the zoom accordingly.
                     let scale = d.0 as f32 / g.width.max(1) as f32;
-                    g.paint(ui.ctx(), &painter, dest, area, z * scale, z >= 2.0, Color32::WHITE);
+                    g.paint(ui.ctx(), &painter, dest, area, z * scale, sharp_at(core.settings.sharp_pixels(), z), Color32::WHITE);
                     zshow = Some(z);
                 }
                 let busy = self.diff.busy.is_some();
@@ -2947,7 +3351,7 @@ impl Compare {
                 let open_id = ui.scope_id().with("cmp-show-open");
                 let was_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
                 let r = widgets::labeled_menu_button(ui, I::STACK, SHOW_LABEL, tip, was_open);
-                let open = egui::Popup::menu(&r).show(|ui| self.show_menu(ui)).is_some();
+                let open = egui::Popup::menu(&r).show(|ui| self.show_menu(ui, core)).is_some();
                 ui.data_mut(|d| d.insert_temp(open_id, open));
             }
             // Culling on the selected pane (keys act on the pane under the pointer).
@@ -3005,7 +3409,7 @@ impl Compare {
 
     /// The Show menu: what is drawn over the images, how Side by side lays
     /// out the panes, and the Metadata window.
-    fn show_menu(&mut self, ui: &mut Ui) {
+    fn show_menu(&mut self, ui: &mut Ui, core: &mut Core) {
         ui.set_min_width(250.0);
         let blind = self.blind();
         let toggle = |ui: &mut Ui, on: bool, icon: &str, label: &str, key: &str, tip: &str| {
@@ -3033,6 +3437,10 @@ impl Compare {
                 }
             }
         });
+        let sharp = core.settings.sharp_pixels().applies(true);
+        if toggle(ui, sharp, Command::ToggleSharpPixels.icon(), "Sharp pixels", &key_text(Command::ToggleSharpPixels), "From 100% up each image pixel is a sharp square, so noise and sharpening show as they are (Settings, Zoom says where)") {
+            self.toggle_sharp(core);
+        }
         if !self.pair_mode() && self.panes.len() >= 2 {
             ui.separator();
             menu_caption(ui, "Layout");
@@ -3056,6 +3464,12 @@ impl Compare {
                 self.info_request = Some(InfoRequest::Metadata);
                 ui.close();
             }
+        }
+        ui.separator();
+        let tip = "Back to side by side, linked zoom and fit, with nothing over the images. The next Compare starts this way too";
+        if widgets::menu_item(ui, I::ARROW_COUNTER_CLOCKWISE, "Reset view", "").on_hover_text(tip).clicked() {
+            self.reset_view();
+            ui.close();
         }
     }
 
@@ -3101,6 +3515,7 @@ impl Compare {
             .on_hover_text("Find the same scene content in every image and warp B-D onto A, so phones with different lenses and crops line up pixel for pixel; every pane then zooms to the view they all share. The difference view uses the aligned images. Mark up works on the originals.")
             .clicked()
         {
+            self.keep_view = false;
             self.toggle_alignment(core);
             ui.close();
         }
@@ -3146,7 +3561,7 @@ impl Compare {
                     self.set_basis(basis);
                 }
                 BarPart::Views => {
-                    widgets::submenu(ui, I::STACK, SHOW_LABEL, |ui| self.show_menu(ui));
+                    widgets::submenu(ui, I::STACK, SHOW_LABEL, |ui| self.show_menu(ui, core));
                 }
                 BarPart::Cull if !self.panes.is_empty() => {
                     sep(ui);
@@ -3268,6 +3683,7 @@ fn help_rows(km: &keymap::Keymap, blind: Option<bool>) -> Vec<(String, String)> 
     rows.push((one(AlignToA), "Align to A: match the field of view"));
     rows.push((one(TogglePixelValues), "Pixel values at the same spot in every pane"));
     rows.push((one(CycleInspect), "Inspect view: clipping, false color, peaking, channels"));
+    rows.push((one(ToggleSharpPixels), "Sharp pixels when zoomed in"));
     if !in_blind {
         rows.push((one(LineProfile), "Line profile: brightness along a line, edge width"));
     }
@@ -3535,6 +3951,36 @@ mod tests {
     fn starts_side_by_side_linked_with_same_framing() {
         assert_eq!(START, (CmpMode::SideBySide, true, Basis::Relative));
         assert_eq!(MODES, [CmpMode::SideBySide, CmpMode::Split, CmpMode::Difference]);
+    }
+
+    #[test]
+    fn view_setup_names_round_trip() {
+        for m in MODES {
+            assert_eq!(from_setup_name(&MODES, &setup_name(m), CmpMode::SideBySide), m);
+        }
+        for l in PaneLayout::ALL {
+            assert_eq!(from_setup_name(&PaneLayout::ALL, &setup_name(l), PaneLayout::Auto), l);
+        }
+        for m in InspectMode::ALL {
+            assert_eq!(from_setup_name(&InspectMode::ALL, &setup_name(m), InspectMode::Off), m);
+        }
+        assert_eq!(from_setup_name(&MODES, "NoSuchMode", CmpMode::SideBySide), CmpMode::SideBySide);
+        // The default setup is how Compare always started.
+        let d = CompareSetup::default();
+        assert_eq!(from_setup_name(&MODES, &d.mode, CmpMode::Split), START.0);
+        assert_eq!(d.sync, START.1);
+        assert_eq!(d.pixel_basis, START.2 == Basis::Pixel);
+        assert_eq!(from_setup_name(&PaneLayout::ALL, &d.arrange, PaneLayout::Grid), PaneLayout::Auto);
+        assert_eq!(from_setup_name(&InspectMode::ALL, &d.inspect, InspectMode::Luma), InspectMode::Off);
+    }
+
+    #[test]
+    fn sharp_pixels_from_100_percent() {
+        assert!(sharp_at(SharpPixels::InCompare, 1.0) && sharp_at(SharpPixels::InCompare, 3.0));
+        assert!(!sharp_at(SharpPixels::InCompare, 0.5) && !sharp_at(SharpPixels::Never, 4.0));
+        assert!(sharp_at(SharpPixels::Everywhere, 1.0));
+        assert!(sharp_pixels_note(SharpPixels::Never, true).starts_with("Smoothed pixels"));
+        assert!(sharp_pixels_note(SharpPixels::Everywhere, false).starts_with("Sharp pixels"));
     }
 
     #[test]

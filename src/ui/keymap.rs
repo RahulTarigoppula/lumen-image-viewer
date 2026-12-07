@@ -206,6 +206,7 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
             ("V", FlipVertical),
             ("Shift+V", TogglePixelValues),
             ("Shift+O", CycleInspect),
+            ("N", ToggleSharpPixels),
             ("Ctrl+T", CopyImageText),
             ("X", Crop),
             ("Ctrl+R", Resize),
@@ -301,6 +302,7 @@ fn common(mode: KeyMode) -> Vec<(&'static str, Command)> {
             ("V", TogglePixelValues),
             ("P", LineProfile),
             ("O", CycleInspect),
+            ("N", ToggleSharpPixels),
             ("M", ToggleMarkup),
             ("C", ToggleReview),
             ("?", CompareHelp),
@@ -382,7 +384,7 @@ pub fn commands_of(mode: KeyMode) -> Vec<Command> {
     use Command::*;
     match mode {
         KeyMode::Compare => {
-            let mut v = vec![ZoomIn, ZoomOut, ZoomFit, ZoomActual, PanLeft, PanRight, PanUp, PanDown, ViewSideBySide, ViewSplit, ViewDifference, JumpDivider, ToggleLink, SwapAB, AlignToA, ToggleHistogram, ToggleCameraInfo, TogglePixelValues, CycleInspect, LineProfile, ToggleMarkup, ToggleReview, Undo, Redo, ExportReport];
+            let mut v = vec![ZoomIn, ZoomOut, ZoomFit, ZoomActual, PanLeft, PanRight, PanUp, PanDown, ViewSideBySide, ViewSplit, ViewDifference, JumpDivider, ToggleLink, SwapAB, AlignToA, ToggleHistogram, ToggleCameraInfo, TogglePixelValues, CycleInspect, ToggleSharpPixels, LineProfile, ToggleMarkup, ToggleReview, Undo, Redo, ExportReport];
             v.extend((0..=5).map(Rate));
             v.extend([ToggleFlag, KeepOnly, Delete, PrevScene, NextScene, ToggleScorecard, CompareHelp]);
             v
@@ -949,8 +951,9 @@ mod tests {
         assert!(km.keys_for(KeyMode::Viewer, Command::ZoomIn).is_empty());
     }
 
-    /// The keys Compare read directly (`consume_key`) before it used the keymap.
-    const OLD_COMPARE_KEYS: [(&str, Command); 42] = [
+    /// The keys Compare read directly (`consume_key`) before it used the
+    /// keymap, and N for sharp pixels (2.3).
+    const OLD_COMPARE_KEYS: [(&str, Command); 43] = [
         ("PgDn", Command::NextScene),
         ("PgUp", Command::PrevScene),
         ("S", Command::ToggleScorecard),
@@ -986,6 +989,7 @@ mod tests {
         ("V", Command::TogglePixelValues),
         ("P", Command::LineProfile),
         ("O", Command::CycleInspect),
+        ("N", Command::ToggleSharpPixels),
         ("M", Command::ToggleMarkup),
         ("C", Command::ToggleReview),
         ("?", Command::CompareHelp),

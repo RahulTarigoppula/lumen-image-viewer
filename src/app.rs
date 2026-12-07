@@ -342,6 +342,8 @@ pub struct App {
     slideshow_from_viewer: bool,
     /// Video mode was opened from the viewer's video (return there when it closes).
     video_from_viewer: bool,
+    /// Compare was opened from the viewer (Esc goes back to its image).
+    compare_from_viewer: bool,
     /// Frames started so far, up to 2 (startup milestones).
     startup_frames: u8,
     /// When the previous frame started (dev hook `bench`: frame intervals).
@@ -506,6 +508,7 @@ impl App {
             file_undo: Vec::new(),
             slideshow_from_viewer: false,
             video_from_viewer: false,
+            compare_from_viewer: false,
             startup_frames: 0,
             last_frame_start: None,
             dev_input: Vec::new(),
@@ -1176,7 +1179,20 @@ impl App {
                 self.set_fullscreen(true);
             }
             Compare => {
-                let sel: Vec<PathBuf> = self.browser.selected_paths().into_iter().filter(|p| !p.is_dir()).collect();
+                let in_viewer = self.mode == Mode::Viewer;
+                let mut sel: Vec<PathBuf> = self.browser.selected_paths().into_iter().filter(|p| !p.is_dir()).collect();
+                // In the viewer the selection counts only when it holds the
+                // image on screen (else it is an old one from the browser);
+                // that image comes first.
+                if in_viewer {
+                    match self.viewer.current().cloned() {
+                        Some(cur) if sel.contains(&cur) => {
+                            sel.retain(|p| p != &cur);
+                            sel.insert(0, cur);
+                        }
+                        _ => sel.clear(),
+                    }
+                }
                 let vids = sel.iter().filter(|p| crate::video::is_video_path(p)).count();
                 if vids >= 2 {
                     self.open_video_mode(sel);
@@ -1211,6 +1227,7 @@ impl App {
                     self.core.toasts.info(format!("Comparing the first 4 of {}", imgs.len()));
                 }
                 self.compare = Some(crate::ui::compare::Compare::new(imgs.into_iter().take(4).collect(), &self.core));
+                self.compare_from_viewer = in_viewer;
                 self.mode = Mode::Compare;
             }
             ToggleFlag => {
@@ -1475,6 +1492,11 @@ impl App {
                     let ctx = self.core.ctx.clone();
                     self.browser.cycle_focus(&ctx, cmd == NextPane);
                 }
+            }
+            ToggleSharpPixels => {
+                let m = self.core.settings.sharp_pixels().toggled(false);
+                self.core.settings.set_sharp_pixels(m);
+                self.core.toasts.info(crate::ui::compare::sharp_pixels_note(m, false));
             }
             CycleInspect => {
                 self.viewer.cycle_inspect();
@@ -3651,6 +3673,14 @@ impl App {
         if self.mode == Mode::Video {
             return; // video mode handles its own drops
         }
+        // On Compare: replace the pane they land on, or add panes.
+        if self.mode == Mode::Compare && !self.modal_open() {
+            if let Some(c) = &mut self.compare {
+                let pos = how.as_ref().and_then(|d| d.pos(ctx.pixels_per_point())).or_else(|| ctx.input(|i| i.pointer.hover_pos()));
+                c.drop_files(dropped, pos, &mut self.core);
+                return;
+            }
+        }
         // Onto a folder in the browser: copy or move them there, as Explorer
         // does. The zones are where the folders were in the last frame.
         if let Some(how) = how.filter(|_| self.mode == Mode::Browser && !self.modal_open()) {
@@ -3686,6 +3716,10 @@ impl App {
         if target != self.os_target {
             self.os_target = target;
             ctx.request_repaint();
+        }
+        // Over Compare: which pane the files would replace, or that they are added.
+        if let (Some(pos), Some(c), Mode::Compare) = (pos, &self.compare, self.mode) {
+            crate::ui::browser::pointer_badge(ctx, pos, &c.drop_hint(Some(pos), drag.files.len()), &self.core.pal);
         }
         if let (Some(pos), DropPlan::Transfer { dest, op, .. }) = (pos, &plan) {
             let name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| dest.display().to_string());
@@ -3800,6 +3834,12 @@ impl App {
         let scorecard = self.compare.as_ref().map(|c| c.scorecard).unwrap_or(true);
         let mut c = crate::ui::compare::Compare::new_scene(files, &self.core, link, &w.ws.root);
         c.scorecard = scorecard;
+        // Page Up / Page Down keep the view set up for the previous scene.
+        if let Some(prev) = self.compare.as_ref().filter(|p| p.link.as_ref().is_some_and(|l| !l.blind)) {
+            c.carry_view(prev);
+        }
+        // The next scene decodes at low priority once this one is on screen.
+        c.preload = w.step_scene(k, 1).map(|n| w.link_for(n).0.into_iter().filter(|f| crate::formats::is_image_path(f)).collect()).unwrap_or_default();
         self.compare = Some(c);
         if let Some(w) = &mut self.workbench {
             w.selected = k;
@@ -4288,11 +4328,28 @@ impl eframe::App for App {
                             }
                             self.mode = Mode::Workbench;
                         }
+                        // Opened from the viewer: back to its image.
+                        _ if self.compare_from_viewer && self.viewer.current().is_some() => {
+                            self.compare = None;
+                            self.mode = Mode::Viewer;
+                        }
                         _ => {
                             self.compare = None;
                             self.mode = Mode::Browser;
                         }
                     }
+                    self.compare_from_viewer = false;
+                } else if let Some(path) = self.compare.as_mut().and_then(|c| c.open_in_viewer.take()) {
+                    // "Open in viewer" on a pane.
+                    self.compare = None;
+                    match self.viewer.list.iter().position(|p| p == &path).filter(|_| self.compare_from_viewer) {
+                        Some(i) => {
+                            self.viewer.go_to(i, self.core.settings.fit_mode);
+                            self.mode = Mode::Viewer;
+                        }
+                        None => self.open_file(&path),
+                    }
+                    self.compare_from_viewer = false;
                 }
             }
             Mode::Workbench => {
@@ -4550,6 +4607,9 @@ impl App {
                     }
                     if let Some(s) = &self.slideshow {
                         self.dev.write_state(&format!("slideshow: {}", s.state_text()));
+                    }
+                    if let (Some(c), Mode::Compare) = (&self.compare, self.mode) {
+                        self.dev.write_state(&format!("compare: {}", c.state_text()));
                     }
                 }
             }
