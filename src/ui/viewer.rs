@@ -1307,8 +1307,9 @@ impl Viewer {
                     let pending = g.paint(ui.ctx(), &faded, dest, view, self.zoom, nearest, Color32::WHITE);
                     self.drawn = Some(Drawn { path: gp.clone(), full: true, src: FadeSrc::Gpu(*key), rect: dest, zoom: self.zoom, nearest, pass });
                     // Nothing left to upload for the image on screen: get the
-                    // next one ready so it is sharp on its first frame.
-                    if !pending && self.zoom_target.is_none() && !self.has_tool() && self.gpu_build.is_none() {
+                    // next one ready so it is sharp on its first frame (after a
+                    // crossfade, which may still need the outgoing spare copy).
+                    if !pending && self.fade.is_none() && self.zoom_target.is_none() && !self.has_tool() && self.gpu_build.is_none() {
                         self.prewarm_neighbour(ui, core, view, ppp);
                     }
                 }
