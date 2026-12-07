@@ -32,10 +32,26 @@ const MAX_TREE_FILES: usize = 50_000;
 /// A folder listing from the background thread.
 struct Listing {
     folder: PathBuf,
+    /// `folder` spelled as on disk (a typed "c:\photos" is "C:\Photos").
+    real: PathBuf,
     res: std::io::Result<Vec<Entry>>,
     mtime: Option<SystemTime>,
     /// "Include subfolders" stopped at its limit.
     cut: bool,
+}
+
+/// Look up a typed address on a thread: the path as spelled on disk, and
+/// whether it is a folder (`None` when it is not there).
+fn check_address(typed: PathBuf, ctx: &egui::Context) -> Receiver<(PathBuf, Option<bool>)> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let path = crate::fileops::true_case(&typed);
+        let kind = std::fs::metadata(&path).ok().map(|m| m.is_dir());
+        let _ = tx.send((path, kind));
+        ctx.request_repaint();
+    });
+    rx
 }
 
 pub enum BrowserEvent {
@@ -90,6 +106,9 @@ pub struct Browser {
     address: Option<String>,
     /// The typed path is not there: shown beside the address field, which stays open.
     address_error: Option<&'static str>,
+    /// The typed path being looked up: as spelled on disk, and whether it is
+    /// a folder (`None`: not there).
+    address_check: Option<Receiver<(PathBuf, Option<bool>)>>,
     pub tree: FolderTree,
     pub scroll_to_focus: bool,
     pub focus_filter: bool,
@@ -196,6 +215,7 @@ impl Browser {
             forward: Vec::new(),
             address: None,
             address_error: None,
+            address_check: None,
             tree: FolderTree::default(),
             scroll_to_focus: false,
             focus_filter: false,
@@ -243,15 +263,16 @@ impl Browser {
         let c = ctx.clone();
         let recursive = self.recursive;
         std::thread::spawn(move || {
+            let real = crate::fileops::true_case(&folder);
             // Read before listing, so a change during the listing is seen by the next poll.
-            let mtime = std::fs::metadata(&folder).and_then(|m| m.modified()).ok();
+            let mtime = std::fs::metadata(&real).and_then(|m| m.modified()).ok();
             let (res, cut) = if recursive {
-                let (v, cut) = catalog::list_tree(&folder, show_hidden, MAX_TREE_FILES);
+                let (v, cut) = catalog::list_tree(&real, show_hidden, MAX_TREE_FILES);
                 (Ok(v), cut)
             } else {
-                (catalog::list_folder(&folder, show_hidden), false)
+                (catalog::list_folder(&real, show_hidden), false)
             };
-            let _ = tx.send(Listing { folder, res, mtime, cut });
+            let _ = tx.send(Listing { folder, real, res, mtime, cut });
             c.request_repaint();
         });
         self.list_rx = Some(rx);
@@ -500,9 +521,13 @@ impl Browser {
     /// Called every frame: receive listings, poll for folder changes.
     pub fn tick(&mut self, core: &mut Core) {
         if let Some(rx) = &self.list_rx {
-            if let Ok(Listing { folder, res, mtime, cut }) = rx.try_recv() {
+            if let Ok(Listing { folder, real, res, mtime, cut }) = rx.try_recv() {
                 self.list_rx = None;
                 if folder == self.folder {
+                    if real != folder {
+                        self.folder = real;
+                        self.tree.reveal(&self.folder.clone());
+                    }
                     self.loading = false;
                     self.dir_mtime = mtime;
                     self.truncated = cut;
@@ -908,6 +933,27 @@ impl Browser {
             }
             if r.changed() {
                 self.address_error = None;
+                self.address_check = None;
+            }
+            if let Some(found) = self.address_check.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.address_check = None;
+                match found {
+                    (path, Some(true)) => ev.push(BrowserEvent::Navigate(path)),
+                    // A file: open its folder with the file selected.
+                    (path, Some(false)) => {
+                        if let Some(parent) = path.parent() {
+                            self.pending_select = Some(path.clone());
+                            ev.push(BrowserEvent::Navigate(parent.to_path_buf()));
+                        }
+                    }
+                    // Not there: say so and keep the text to correct.
+                    (_, None) => {
+                        self.address_error = Some("Folder not found");
+                        return;
+                    }
+                }
+                self.address = None;
+                return;
             }
             if !r.has_focus() && !r.lost_focus() {
                 r.request_focus();
@@ -916,26 +962,19 @@ impl Browser {
                 // Consume Enter so the grid does not also open the focused item.
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
                     let typed = text.trim().trim_matches('"').trim();
-                    let path = crate::fileops::true_case(Path::new(typed));
-                    if path.is_dir() {
-                        ev.push(BrowserEvent::Navigate(path));
-                    } else if path.is_file() {
-                        // A file: open its folder with the file selected.
-                        if let Some(parent) = path.parent() {
-                            self.pending_select = Some(path.clone());
-                            ev.push(BrowserEvent::Navigate(parent.to_path_buf()));
-                        }
-                    } else if !typed.is_empty() {
-                        // Not there: say so and keep the text to correct. The field
-                        // takes the focus back now: egui reports `lost_focus` for
-                        // two frames, and the next one would close the field.
-                        self.address_error = Some("Folder not found");
+                    if !typed.is_empty() {
+                        // Looked up on a thread (a network path may be slow); the
+                        // field stays open until the answer comes. It takes the
+                        // focus back now: egui reports `lost_focus` for two
+                        // frames, and the next one would close the field.
+                        self.address_check = Some(check_address(PathBuf::from(typed), ui.ctx()));
                         r.request_focus();
                         return;
                     }
                 }
                 self.address = None;
                 self.address_error = None;
+                self.address_check = None;
             }
             return;
         }

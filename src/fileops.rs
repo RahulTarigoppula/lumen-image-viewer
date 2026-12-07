@@ -306,6 +306,9 @@ fn disk_name(_path: &Path) -> Option<std::ffi::OsString> {
 /// stops (CopyFileExW polls this flag and deletes its partial file) and no
 /// further copy starts.
 static CANCEL_COPIES: AtomicI32 = AtomicI32::new(0);
+/// Set to stop the copy in progress (Stop on the progress card, or Lumen
+/// quitting): CopyFileExW polls it. Cleared when the next file job starts.
+static STOP_COPY: AtomicI32 = AtomicI32::new(0);
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Staging folders of the copies in progress (see [`copy_into_place`]).
 static STAGING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -317,6 +320,31 @@ fn staging() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
 /// Stop the copy in progress and refuse new ones (Lumen is quitting).
 pub fn cancel_copies() {
     CANCEL_COPIES.store(1, Ordering::SeqCst);
+    STOP_COPY.store(1, Ordering::SeqCst);
+}
+
+/// Stop the copy in progress (the user stopped the file job); the partial
+/// file is removed.
+pub fn stop_copy() {
+    STOP_COPY.store(1, Ordering::SeqCst);
+}
+
+/// Let copies run again after [`stop_copy`] (a new file job starts), unless
+/// Lumen is quitting.
+pub fn allow_copies() {
+    if !copies_cancelled() {
+        STOP_COPY.store(0, Ordering::SeqCst);
+    }
+}
+
+fn copy_stopped() -> Option<io::Error> {
+    if copies_cancelled() {
+        Some(io::Error::new(io::ErrorKind::Interrupted, "stopped because Lumen is closing"))
+    } else if STOP_COPY.load(Ordering::SeqCst) != 0 {
+        Some(io::Error::new(io::ErrorKind::Interrupted, "stopped"))
+    } else {
+        None
+    }
 }
 
 pub fn copies_cancelled() -> bool {
@@ -337,8 +365,8 @@ pub fn remove_partial_copies() -> usize {
 /// renamed to `dst` once complete, so a copy that fails or is cut short when
 /// Lumen quits never leaves a partial file under the real name.
 fn copy_into_place(src: &Path, dst: &Path) -> io::Result<()> {
-    if copies_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped because Lumen is closing"));
+    if let Some(e) = copy_stopped() {
+        return Err(e);
     }
     let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
         return Err(io::Error::other("invalid destination"));
@@ -355,8 +383,8 @@ fn copy_into_place(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn copy_any(src: &Path, dst: &Path) -> io::Result<()> {
-    if copies_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped because Lumen is closing"));
+    if let Some(e) = copy_stopped() {
+        return Err(e);
     }
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
@@ -371,11 +399,12 @@ fn copy_any(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Copy one file (attributes and times included, as `std::fs::copy`); it
-/// stops early, removing the partial file, once [`cancel_copies`] is called.
+/// stops early, removing the partial file, once [`cancel_copies`] or
+/// [`stop_copy`] is called.
 #[cfg(windows)]
 fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{CopyFileExW, COPY_FILE_FAIL_IF_EXISTS};
-    let cancel = CANCEL_COPIES.as_ptr() as *mut windows::core::BOOL;
+    let cancel = STOP_COPY.as_ptr() as *mut windows::core::BOOL;
     // SAFETY: valid NUL-terminated wide paths for the call's duration; the
     // cancel flag is a static i32 (BOOL) that outlives the call.
     unsafe { CopyFileExW(&win_path(src), &win_path(dst), None, None, Some(cancel), COPY_FILE_FAIL_IF_EXISTS) }.map_err(io_error)
@@ -518,39 +547,94 @@ pub fn properties_dialog(path: &Path) {
     }
 }
 
+/// The desktop wallpaper as Windows has it: the picture ("" for none) and
+/// how it is placed (the `WallpaperStyle` and `TileWallpaper` values).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wallpaper {
+    pub path: String,
+    pub style: String,
+    pub tile: String,
+}
+
+/// `WallpaperStyle` and `TileWallpaper` of a placement: 0 fill, 1 fit,
+/// 2 stretch, 3 tile, 4 center, 5 span.
+fn wallpaper_style(style: u8) -> (&'static str, &'static str) {
+    match style {
+        0 => ("10", "0"),
+        1 => ("6", "0"),
+        2 => ("2", "0"),
+        3 => ("0", "1"),
+        4 => ("0", "0"),
+        _ => ("22", "0"),
+    }
+}
+
 /// Set the desktop wallpaper. `style`: 0 fill, 1 fit, 2 stretch, 3 tile, 4 center, 5 span.
 pub fn set_wallpaper(image_path: &Path, style: u8) -> Result<()> {
+    let (ws, tile) = wallpaper_style(style);
+    apply_wallpaper(&Wallpaper { path: image_path.to_string_lossy().into_owned(), style: ws.into(), tile: tile.into() })
+}
+
+/// Put a wallpaper read with [`current_wallpaper`] back.
+pub fn apply_wallpaper(w: &Wallpaper) -> Result<()> {
     #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Registry::*;
+    {
         use windows::Win32::UI::WindowsAndMessaging::*;
-        let (ws, tile) = match style {
-            0 => ("10", "0"),
-            1 => ("6", "0"),
-            2 => ("2", "0"),
-            3 => ("0", "1"),
-            4 => ("0", "0"),
-            _ => ("22", "0"),
-        };
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, windows::core::w!("Control Panel\\Desktop"), Some(0), KEY_SET_VALUE, &mut key).is_ok() {
-            for (name, val) in [("WallpaperStyle", ws), ("TileWallpaper", tile)] {
-                let wide: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
-                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                let _ = RegSetValueExW(key, &windows::core::HSTRING::from(name), Some(0), REG_SZ, Some(bytes));
+        for (name, val) in [("WallpaperStyle", &w.style), ("TileWallpaper", &w.tile)] {
+            if !val.is_empty() {
+                let _ = crate::shell::reg_set(r"Control Panel\Desktop", name, val);
             }
-            let _ = RegCloseKey(key);
         }
-        let mut wide: Vec<u16> = image_path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-        SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_mut_ptr() as *mut _),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        )
-        .map_err(|e| anyhow!("Could not set wallpaper: {e}"))?;
+        let mut wide: Vec<u16> = w.path.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide.as_mut_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }.map_err(|e| anyhow!("Could not set wallpaper: {e}"))?;
     }
+    #[cfg(not(windows))]
+    let _ = w;
     Ok(())
+}
+
+/// The wallpaper now, to put it back later. When its picture is gone (Windows
+/// keeps a copy of its own, `TranscodedWallpaper`), that copy is saved as
+/// `backup` and stands in for it.
+pub fn current_wallpaper(backup: &Path) -> Result<Wallpaper> {
+    #[cfg(windows)]
+    let w = {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut buf = vec![0u16; 1024];
+        unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, Some(buf.as_mut_ptr() as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.map_err(|e| anyhow!("Could not read the wallpaper: {e}"))?;
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let mut path = String::from_utf16_lossy(&buf[..end]);
+        let style = crate::shell::reg_get(r"Control Panel\Desktop", "WallpaperStyle").unwrap_or_default();
+        let tile = crate::shell::reg_get(r"Control Panel\Desktop", "TileWallpaper").unwrap_or_default();
+        if !path.is_empty() && !Path::new(&path).is_file() {
+            let transcoded = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Themes\TranscodedWallpaper"));
+            if let Some(t) = transcoded.filter(|t| t.is_file()) {
+                if let Some(dir) = backup.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                std::fs::copy(&t, backup).context("Could not keep a copy of the wallpaper")?;
+                path = backup.to_string_lossy().into_owned();
+            }
+        }
+        Wallpaper { path, style, tile }
+    };
+    #[cfg(not(windows))]
+    let w = {
+        let _ = backup;
+        Wallpaper::default()
+    };
+    Ok(w)
+}
+
+/// Where to write a converted wallpaper in `dir`: never over the picture of
+/// `previous` (it is needed to put that one back).
+pub fn wallpaper_file(dir: &Path, previous: &Wallpaper) -> PathBuf {
+    let a = dir.join("wallpaper.jpg");
+    if same_path(&a, Path::new(&previous.path)) {
+        dir.join("wallpaper-2.jpg")
+    } else {
+        a
+    }
 }
 
 pub fn copy_image_to_clipboard(img: &image::RgbaImage) -> Result<()> {
@@ -568,6 +652,15 @@ pub fn paste_image_from_clipboard() -> Result<image::RgbaImage> {
     let data = cb.get_image().map_err(|_| anyhow!("The clipboard doesn't contain an image"))?;
     image::RgbaImage::from_raw(data.width as u32, data.height as u32, data.bytes.into_owned())
         .ok_or_else(|| anyhow!("Invalid clipboard image"))
+}
+
+/// The clipboard holds a picture: a cheap check (the clipboard is not
+/// opened or read), so the UI can answer at once when there is none.
+pub fn clipboard_has_image() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5};
+    // SAFETY: plain queries; the clipboard is not opened.
+    [CF_DIB.0, CF_DIBV5.0, CF_BITMAP.0].iter().any(|&f| unsafe { IsClipboardFormatAvailable(u32::from(f)) }.is_ok())
 }
 
 pub fn copy_text(text: &str) {
@@ -981,6 +1074,21 @@ pub fn remove_listed(list: &mut Vec<PathBuf>, index: usize, gone: &std::collecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converted_wallpaper_never_overwrites_the_previous_one() {
+        let dir = Path::new(r"C:\Users\me\AppData\Roaming\Lumen");
+        let other = Wallpaper { path: r"C:\Pictures\beach.jpg".into(), ..Default::default() };
+        assert_eq!(wallpaper_file(dir, &other), dir.join("wallpaper.jpg"));
+        assert_eq!(wallpaper_file(dir, &Wallpaper::default()), dir.join("wallpaper.jpg"));
+        // Lumen's own converted file is the wallpaper now: write the other name.
+        let ours = Wallpaper { path: r"c:\users\me\appdata\roaming\lumen\WALLPAPER.JPG".into(), ..Default::default() };
+        assert_eq!(wallpaper_file(dir, &ours), dir.join("wallpaper-2.jpg"));
+        let second = Wallpaper { path: dir.join("wallpaper-2.jpg").to_string_lossy().into_owned(), ..Default::default() };
+        assert_eq!(wallpaper_file(dir, &second), dir.join("wallpaper.jpg"));
+        assert_eq!(wallpaper_style(0), ("10", "0"));
+        assert_eq!(wallpaper_style(3), ("0", "1"));
+    }
 
     #[test]
     fn removing_many_matches_removing_one_by_one() {

@@ -25,6 +25,17 @@ pub struct OrderStore {
     /// Set by the background writer when a save failed (saved again next time).
     #[serde(skip)]
     write_failed: Arc<AtomicBool>,
+    /// The file being read on a background thread (see [`OrderStore::load_in_background`]).
+    #[serde(skip)]
+    loading: crate::persist::Pending<OrderStore>,
+}
+
+/// A copy of the saved fields, serialized on the writer thread.
+#[derive(Serialize)]
+struct Snapshot {
+    folders: HashMap<String, Vec<String>>,
+    recent: Vec<String>,
+    inactive: std::collections::HashSet<String>,
 }
 
 fn key(folder: &Path) -> String {
@@ -47,6 +58,38 @@ impl OrderStore {
                 Self::default()
             }
         }
+    }
+
+    /// An empty store that reads the file on a background thread (calling
+    /// `done` after). Until it has been read no folder has an order; a
+    /// change waits for it first.
+    pub fn load_in_background(done: impl FnOnce() + Send + 'static) -> Self {
+        OrderStore { loading: crate::persist::Pending::spawn(Self::load, done), ..Default::default() }
+    }
+
+    /// Take in the file read in the background, once it is there. True
+    /// when it just arrived (a folder shown may need sorting again).
+    pub fn poll(&mut self) -> bool {
+        match self.loading.try_take() {
+            Some(s) => {
+                self.adopt(s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wait for the file being read in the background (before a change).
+    fn settle(&mut self) {
+        if let Some(s) = self.loading.wait() {
+            self.adopt(s);
+        }
+    }
+
+    fn adopt(&mut self, s: OrderStore) {
+        self.folders = s.folders;
+        self.recent = s.recent;
+        self.inactive = s.inactive;
     }
 
     /// Save now on this thread (on exit), after any background save still running.
@@ -73,10 +116,10 @@ impl OrderStore {
         if !self.dirty {
             return;
         }
-        if let Ok(text) = serde_json::to_string(self) {
-            crate::persist::write_later(Self::file(), text.into_bytes(), Some(&self.write_failed));
-            self.dirty = false;
-        }
+        // Copied here (a few thousand folders at most), serialized on the writer thread.
+        let snapshot = Snapshot { folders: self.folders.clone(), recent: self.recent.clone(), inactive: self.inactive.clone() };
+        crate::persist::write_later_with(Self::file(), move || serde_json::to_vec(&snapshot).ok(), Some(&self.write_failed));
+        self.dirty = false;
     }
 
     /// The saved order of `folder`, if any.
@@ -96,6 +139,7 @@ impl OrderStore {
 
     /// Show (or stop showing) the folder's arrangement; it is kept either way.
     pub fn set_active(&mut self, folder: &Path, on: bool) {
+        self.settle();
         let k = key(folder);
         let changed = if on { self.inactive.remove(&k) } else { self.folders.contains_key(&k) && self.inactive.insert(k) };
         self.dirty |= changed;
@@ -107,6 +151,7 @@ impl OrderStore {
     }
 
     pub fn set(&mut self, folder: &Path, names: Vec<String>) {
+        self.settle();
         let k = key(folder);
         self.recent.retain(|r| r != &k);
         self.recent.push(k.clone());
@@ -121,6 +166,7 @@ impl OrderStore {
     }
 
     pub fn clear(&mut self, folder: &Path) {
+        self.settle();
         let k = key(folder);
         if self.folders.remove(&k).is_some() {
             self.recent.retain(|r| r != &k);
@@ -138,6 +184,7 @@ impl OrderStore {
     /// applied together, not one after the other). Moves to another folder are
     /// ignored: the file simply leaves this folder's order.
     pub fn rename_many(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        self.settle();
         let mut by_dir: HashMap<String, HashMap<String, String>> = HashMap::new();
         for (from, to) in moves {
             let (Some(dir), Some(old), Some(new)) = (from.parent(), from.file_name(), to.file_name()) else { continue };
@@ -183,6 +230,29 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// A store read in the background: a change waits for it, and the
+    /// snapshot a save writes reads back.
+    #[test]
+    fn background_load_then_snapshot() {
+        let mut s = OrderStore {
+            loading: crate::persist::Pending::spawn(
+                || {
+                    let mut o = OrderStore::default();
+                    o.set(Path::new(r"C:\a"), v(&["x.jpg", "y.jpg"]));
+                    o
+                },
+                || {},
+            ),
+            ..Default::default()
+        };
+        s.set(Path::new(r"C:\b"), v(&["z.jpg"]));
+        assert_eq!(s.get(Path::new(r"c:\A")), Some(&v(&["x.jpg", "y.jpg"])[..]));
+        let snap = Snapshot { folders: s.folders.clone(), recent: s.recent.clone(), inactive: s.inactive.clone() };
+        let back: OrderStore = serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(back.get(Path::new(r"C:\b")), Some(&v(&["z.jpg"])[..]));
+        assert_eq!(back.recent.len(), 2);
     }
 
     #[test]

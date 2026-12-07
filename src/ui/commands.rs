@@ -201,6 +201,20 @@ pub enum Command {
     NextPane,
     /// Browser: move the keyboard to the previous part.
     PrevPane,
+    // Slideshow (keys in the Slideshow mode of the keymap)
+    SlideshowPause,
+    /// A longer time per slide.
+    SlideshowSlower,
+    /// A shorter time per slide.
+    SlideshowFaster,
+    SlideshowCaption,
+    SlideshowKenBurns,
+    SlideshowShuffle,
+    SlideshowLoop,
+    /// Sound of videos in the slideshow on / off.
+    SlideshowSound,
+    /// The shortcuts overlay of the slideshow.
+    SlideshowHelp,
 }
 
 use Command::*;
@@ -366,6 +380,15 @@ impl Command {
             VoteSame => "Blind test: about the same".into(),
             NextPane => "Next pane: address bar, folders, files".into(),
             PrevPane => "Previous pane".into(),
+            SlideshowPause => "Slideshow: pause / resume".into(),
+            SlideshowSlower => "Slideshow: longer time per picture".into(),
+            SlideshowFaster => "Slideshow: shorter time per picture".into(),
+            SlideshowCaption => "Slideshow: caption on / off".into(),
+            SlideshowKenBurns => "Slideshow: slow pan and zoom".into(),
+            SlideshowShuffle => "Slideshow: shuffle".into(),
+            SlideshowLoop => "Slideshow: loop".into(),
+            SlideshowSound => "Slideshow: sound of videos on / off".into(),
+            SlideshowHelp => "Slideshow shortcuts".into(),
         }
     }
 
@@ -533,6 +556,15 @@ impl Command {
             VoteSame => I::EQUALS,
             NextPane => I::ARROW_SQUARE_RIGHT,
             PrevPane => I::ARROW_SQUARE_LEFT,
+            SlideshowPause => I::PLAY_PAUSE,
+            SlideshowSlower => I::PLUS,
+            SlideshowFaster => I::MINUS,
+            SlideshowCaption => I::CLOSED_CAPTIONING,
+            SlideshowKenBurns => I::FRAME_CORNERS,
+            SlideshowShuffle => I::SHUFFLE,
+            SlideshowLoop => I::REPEAT,
+            SlideshowSound => I::SPEAKER_HIGH,
+            SlideshowHelp => I::QUESTION,
         }
     }
 
@@ -585,6 +617,9 @@ impl Command {
         PanRight, PanUp, PanDown, PrevScene, NextScene, ToggleScorecard, CompareHelp, VoteLeft, VoteRight, VoteSame,
     ];
 
+    /// Commands that act on the slideshow only (its keys; not in the palette).
+    pub const SLIDESHOW: [Command; 9] = [SlideshowPause, SlideshowSlower, SlideshowFaster, SlideshowCaption, SlideshowKenBurns, SlideshowShuffle, SlideshowLoop, SlideshowSound, SlideshowHelp];
+
     /// Every command, including each numbered variant (keymap editor, dev hook).
     pub fn all() -> Vec<Command> {
         let mut v = vec![
@@ -610,6 +645,7 @@ impl Command {
         v.extend([RoundReport, ReportBranding]);
         v.extend(Self::COMPARE);
         v.extend([NextPane, PrevPane]);
+        v.extend(Self::SLIDESHOW);
         #[cfg(feature = "ai")]
         v.push(RunAi);
         v

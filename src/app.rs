@@ -68,7 +68,10 @@ enum PendingPrompt {
 
 enum Confirm {
     /// `permanent`: some files are on a network or removable drive, which has no Recycle Bin.
-    Delete { files: Vec<PathBuf>, permanent: bool },
+    /// `dont_ask`: the "Don't ask again" box (Recycle Bin deletes only).
+    Delete { files: Vec<PathBuf>, permanent: bool, dont_ask: bool },
+    /// Set as wallpaper (see `App::set_wallpaper`), asked first.
+    Wallpaper { path: PathBuf, as_is: bool, img: Option<Arc<image::RgbaImage>> },
     /// Rotate / flip non-JPEG files by decoding and re-encoding them in place.
     Reencode { files: Vec<PathBuf>, jpegs: Vec<PathBuf>, t: Transform },
     /// Saving in place over a file that changed on disk after it was opened
@@ -363,6 +366,8 @@ pub struct App {
     /// Ctrl+Alt+M asked to open this map link: waiting for the privacy
     /// confirmation (url, "don't ask again" checkbox).
     gps_confirm: Option<(String, bool)>,
+    /// The wallpaper before the last Set as wallpaper, for its notice's Undo (notice id).
+    wallpaper_undo: Option<(u64, fileops::Wallpaper)>,
     /// Open floating windows, oldest first (Esc closes the last one).
     window_stack: Vec<Win>,
     /// Full screen was entered from the viewer: leave it when the viewer closes.
@@ -378,6 +383,9 @@ pub struct App {
     /// Where such files would go if dropped now: the folder, and whether it
     /// is the empty area of the folder shown (for the browser's highlight).
     os_target: Option<(PathBuf, bool)>,
+    /// The last folder, opened at start without checking it is there, and
+    /// the folder to show instead when its listing fails.
+    startup_fallback: Option<(PathBuf, PathBuf)>,
 }
 
 /// Floating windows that Esc can close, most recently opened first.
@@ -425,15 +433,22 @@ impl App {
         });
         crate::devhook::mark("services");
 
-        let start_folder = settings
-            .last_folder
-            .clone()
-            .filter(|p| p.is_dir())
-            .or_else(dirs::picture_dir)
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("C:\\"));
+        // The last folder is not checked here: an offline network folder would
+        // hold up the first frame. Its listing fails instead, and the browser
+        // then falls back to Pictures (see `startup_fallback`).
+        let home = || dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("C:\\"));
+        let start_folder = settings.last_folder.clone().unwrap_or_else(home);
+        let startup_fallback = settings.last_folder.is_some().then(|| (start_folder.clone(), home()));
 
-        let tags = TagStore::load();
+        // Tags and custom orders are read on threads; the views refresh when they arrive.
+        let tags = TagStore::load_in_background({
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        });
+        let orders = lumen_core::order::OrderStore::load_in_background({
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        });
         crate::devhook::mark("tags");
         let browser = Browser::new(start_folder.clone());
         crate::devhook::mark("browser");
@@ -445,7 +460,7 @@ impl App {
                 settings,
                 pal,
                 tags,
-                orders: lumen_core::order::OrderStore::load(),
+                orders,
                 loader,
                 thumbs,
                 meta,
@@ -515,6 +530,7 @@ impl App {
             saving: None,
             undoing: None,
             gps_confirm: None,
+            wallpaper_undo: None,
             window_stack: Vec::new(),
             fullscreen_from_viewer: false,
             maximized_before_fullscreen: false,
@@ -522,6 +538,7 @@ impl App {
             os_drag: None,
             os_drop: None,
             os_target: None,
+            startup_fallback: None,
         };
         crate::devhook::mark("app_struct");
         crate::ui::keymap::install(&app.core.settings);
@@ -552,7 +569,10 @@ impl App {
         match initial {
             Some(p) if p.is_file() => app.open_file(&p),
             Some(p) if p.is_dir() => app.navigate(p),
-            _ => app.navigate(start_folder),
+            _ => {
+                app.navigate(start_folder);
+                app.startup_fallback = startup_fallback;
+            }
         }
         crate::devhook::mark("navigate");
         app
@@ -561,9 +581,10 @@ impl App {
     // ------------------------------------------------------------ navigation
 
     pub fn navigate(&mut self, folder: PathBuf) {
-        // A typed "c:\photos" must match the tree's "C:\Photos".
-        let folder = fileops::true_case(&folder);
-        if folder != self.browser.folder && self.browser.folder.exists() && !self.browser.entries.is_empty() {
+        // A typed "c:\photos" becomes the tree's "C:\Photos" on the listing
+        // thread (no disk access here: a network folder may be slow).
+        // Entries mean the current folder was listed, so it is there.
+        if !fileops::same_path(&folder, &self.browser.folder) && self.browser.error.is_none() && !self.browser.entries.is_empty() {
             self.browser.back.push(self.browser.folder.clone());
             self.browser.forward.clear();
         }
@@ -642,6 +663,7 @@ impl App {
                 let list = self.browser.media_paths();
                 let idx = list.iter().position(|p| p == &entry.path).unwrap_or(0);
                 self.viewer.open(list, idx, self.core.settings.fit_mode);
+                self.seed_viewer_stats();
                 self.viewer_from_browser = true;
                 self.mode = Mode::Viewer;
                 if self.core.settings.open_viewer_fullscreen {
@@ -708,6 +730,25 @@ impl App {
         }
     }
 
+    /// A listing arrived: the folder's spelling on disk replaces a typed one
+    /// in the settings, and a last folder that is gone at start gives way to
+    /// Pictures.
+    fn after_listing(&mut self) {
+        let folder = self.browser.folder.clone();
+        let s = &mut self.core.settings;
+        if s.last_folder.as_ref().is_some_and(|f| *f != folder && fileops::same_path(f, &folder)) {
+            s.last_folder = Some(folder.clone());
+            s.recent_folders.retain(|r| !fileops::same_path(r, &folder));
+            s.push_recent(&folder);
+        }
+        if let Some((start, home)) = self.startup_fallback.take() {
+            if self.browser.error.is_some() && fileops::same_path(&start, &folder) && !fileops::same_path(&home, &folder) {
+                log::info!("last folder {} is not available; showing {}", start.display(), home.display());
+                self.load_folder(home);
+            }
+        }
+    }
+
     /// Keep the viewer's file list in sync with the browser after a listing refresh.
     fn sync_viewer_list(&mut self) {
         if self.mode != Mode::Viewer || self.browser.loading {
@@ -725,6 +766,13 @@ impl App {
                 self.viewer.index = i;
             }
         }
+        self.seed_viewer_stats();
+    }
+
+    /// Give the viewer the sizes and dates of the folder's files from the
+    /// listing, for its thumbnail keys (no file access when stepping).
+    fn seed_viewer_stats(&mut self) {
+        self.viewer.seed_stats(self.browser.entries.iter().filter(|e| e.is_media()).map(|e| (e.path.as_path(), e.size, e.modified)));
     }
 
     // ------------------------------------------------------------ commands
@@ -882,6 +930,10 @@ impl App {
             // Compare's own commands land here only outside Compare.
             PanLeft | PanRight | PanUp | PanDown | ViewSideBySide | ViewSplit | ViewDifference | JumpDivider | ToggleLink | SwapAB | AlignToA | ToggleCameraInfo | LineProfile | ToggleMarkup | ToggleReview | ExportReport | KeepOnly | NextScene
             | PrevScene | ToggleScorecard | CompareHelp | VoteLeft | VoteRight | VoteSame => self.core.toasts.info("This works in Compare: select two to four images, then Compare"),
+            // The slideshow reads its own keys; these land here only outside it.
+            SlideshowPause | SlideshowSlower | SlideshowFaster | SlideshowCaption | SlideshowKenBurns | SlideshowShuffle | SlideshowLoop | SlideshowSound | SlideshowHelp => {
+                self.core.toasts.info("This works in a slideshow")
+            }
             CommandPalette => self.palette.toggle(),
             Settings => self.show_settings = !self.show_settings,
             ShortcutsHelp => {
@@ -1092,19 +1144,10 @@ impl App {
                         }
                     }
                     _ => {
-                        // Maybe an image bitmap: save it as a new PNG.
-                        if let Ok(img) = fileops::paste_image_from_clipboard() {
-                            let ts = chrono::Local::now().format("Pasted %Y-%m-%d %H%M%S.png").to_string();
-                            let path = fileops::unique_path(&self.browser.folder.join(ts));
-                            let opts = SaveOptions { format: crate::formats::SaveFormat::Png, ..Default::default() };
-                            match crate::encode::save(&img, &path, &opts) {
-                                Ok(()) => {
-                                    self.core.toasts.success(format!("Saved clipboard image as {}", path.file_name().unwrap().to_string_lossy()));
-                                    self.browser.pending_select = Some(path);
-                                    self.browser.reload(&self.core.ctx, self.core.settings.show_hidden_files);
-                                }
-                                Err(e) => self.core.toasts.error(e.to_string()),
-                            }
+                        // Maybe an image bitmap: saved as a new PNG off the UI thread
+                        // (reading a big bitmap and encoding it takes a while).
+                        if fileops::clipboard_has_image() {
+                            self.file_jobs.submit("Pasting the image", paste_image_job(self.browser.folder.clone(), false));
                         } else {
                             self.core.toasts.info("Nothing to paste");
                         }
@@ -1391,31 +1434,19 @@ impl App {
                 // so any thread may fill it).
                 self.file_jobs.submit("Copying the image", copy_image_job(img, p));
             }
-            PasteImage => match fileops::paste_image_from_clipboard() {
-                Ok(img) => {
-                    if self.mode == Mode::Viewer && self.viewer.current().is_some() {
-                        // A new file next to the photo, never an edit of it: a later
-                        // Ctrl+S must not overwrite the original with the clipboard.
-                        let dir = self.viewer.current().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.browser.folder.clone());
-                        let name = chrono::Local::now().format("Pasted %Y-%m-%d %H%M%S.png").to_string();
-                        let path = fileops::unique_path(&dir.join(name));
-                        let opts = SaveOptions { format: crate::formats::SaveFormat::Png, ..Default::default() };
-                        match crate::encode::save(&img, &path, &opts) {
-                            Ok(()) => {
-                                self.core.toasts.success(format!("Clipboard image saved as {}", crate::ui::viewer::file_name(&path)));
-                                if dir == self.browser.folder {
-                                    self.browser.reload(&self.core.ctx, self.core.settings.show_hidden_files);
-                                }
-                                self.open_file(&path);
-                            }
-                            Err(e) => self.core.toasts.error(e.to_string()),
-                        }
-                    } else {
-                        self.run(PasteFiles);
-                    }
+            PasteImage => {
+                if self.mode != Mode::Viewer {
+                    self.run(PasteFiles);
+                } else if !fileops::clipboard_has_image() {
+                    self.core.toasts.info("The clipboard doesn't contain an image");
+                } else {
+                    // A new file next to the photo, never an edit of it: a later
+                    // Ctrl+S must not overwrite the original with the clipboard.
+                    let current = self.viewer.current().cloned();
+                    let dir = current.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.browser.folder.clone());
+                    self.file_jobs.submit("Pasting the image", paste_image_job(dir, current.is_some()));
                 }
-                Err(e) => self.core.toasts.info(e.to_string()),
-            },
+            }
             SetWallpaper => self.set_wallpaper(),
             Print => {
                 if self.mode == Mode::Viewer {
@@ -1875,8 +1906,41 @@ impl App {
         // (or the viewer's edited image) is written as a JPEG first.
         let edited = self.mode == Mode::Viewer && self.viewer.is_dirty();
         let as_is = !edited && matches!(crate::formats::ext_of(&path).as_str(), "jpg" | "jpeg" | "bmp" | "png");
-        // Decoding, encoding and Windows taking the picture take a while: off the UI thread.
-        self.file_jobs.submit("Setting the wallpaper", wallpaper_job(path, as_is, img));
+        // Ctrl+W closes a window in most programs: the desktop changes only when confirmed.
+        self.confirm = Some(Confirm::Wallpaper { path, as_is, img });
+    }
+
+    /// The wallpaper was set: offer to put the one before it back.
+    fn finish_wallpaper(&mut self, previous: Option<fileops::Wallpaper>) {
+        let Some(previous) = previous else {
+            self.core.toasts.success("Desktop wallpaper set");
+            return;
+        };
+        // Apart from the tag notices' ids (those count up from 1).
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some((old, _)) = self.wallpaper_undo.take() {
+            self.core.toasts.dismiss(old);
+        }
+        self.wallpaper_undo = Some((id, previous));
+        self.core.toasts.with_action("Desktop wallpaper set", "Undo", "Put the previous wallpaper back", id);
+    }
+
+    /// A notice's Undo button. False when `id` is not the wallpaper notice's.
+    fn undo_wallpaper_by_id(&mut self, id: u64) -> bool {
+        if !self.wallpaper_undo.as_ref().is_some_and(|(w, _)| *w == id) {
+            return false;
+        }
+        if let Some((_, previous)) = self.wallpaper_undo.take() {
+            self.file_jobs.submit(
+                "Putting the wallpaper back",
+                Box::new(move |_| match fileops::apply_wallpaper(&previous) {
+                    Ok(()) => JobResult::Message { ok: true, text: "Previous wallpaper put back".into() },
+                    Err(e) => JobResult::Message { ok: false, text: e.to_string() },
+                }),
+            );
+        }
+        true
     }
 
     /// Delete, asking first when the setting says so, and always when the files
@@ -1884,7 +1948,7 @@ impl App {
     fn ask_delete(&mut self, files: Vec<PathBuf>) {
         let permanent = fileops::is_permanent_delete(&files);
         if self.core.settings.confirm_delete || permanent {
-            self.confirm = Some(Confirm::Delete { files, permanent });
+            self.confirm = Some(Confirm::Delete { files, permanent, dont_ask: false });
         } else {
             self.delete_files(files);
         }
@@ -2017,14 +2081,36 @@ impl App {
                 self.undoing = None;
                 self.finish_restore(files, res);
             }
-            JobResult::UndoMoves { label, total, done, errs } => {
+            JobResult::UndoMoves { label, total, done, errs, left } => {
                 self.undoing = None;
+                if !left.is_empty() {
+                    // Stopped part way: Ctrl+Z undoes the rest.
+                    self.push_file_undo(label.clone(), left);
+                }
                 self.finish_undo_moves(label, total, done, errs);
             }
-            JobResult::UndoTransform { label, files, ok, restored, errs } => {
+            JobResult::UndoTransform { label, files, ok, restored, errs, t, left } => {
                 self.undoing = None;
-                self.finish_undo_transform(label, files, ok, restored, errs);
+                self.finish_undo_transform(label.clone(), files, ok, restored, errs);
+                if !left.is_empty() {
+                    self.push_undo(FileUndo { label, change: FileChange::Transform { t, files: left } });
+                }
             }
+            JobResult::PastedImage { path, open } => {
+                self.core.toasts.success(format!("Clipboard image saved as {}", crate::ui::viewer::file_name(&path)));
+                if path.parent().is_some_and(|d| fileops::same_path(d, &self.browser.folder)) {
+                    self.browser.pending_select = Some(path.clone());
+                    self.browser.reload(&self.core.ctx, self.core.settings.show_hidden_files);
+                }
+                if open {
+                    self.open_file(&path);
+                }
+            }
+            JobResult::Stopped { label, inner } => {
+                self.finish_file_job(*inner);
+                self.core.toasts.info(format!("Stopped: {label}"));
+            }
+            JobResult::Nothing => {}
             JobResult::Cropped { file, size, gain_map_removed } => {
                 self.forget_file(&file.path);
                 self.show_changed(&[file.path.as_path()]);
@@ -2054,6 +2140,7 @@ impl App {
             }
             JobResult::Message { ok: true, text } => self.core.toasts.success(text),
             JobResult::Message { ok: false, text } => self.core.toasts.error(text),
+            JobResult::WallpaperSet { previous } => self.finish_wallpaper(previous),
             JobResult::CopyText(text) => {
                 let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
                 self.core.ctx.copy_text(text);
@@ -2067,15 +2154,16 @@ impl App {
         if self.file_jobs.queued == 0 {
             return;
         }
-        let (label, done, total) = {
+        let (label, done, total, stoppable, stopping, seq) = {
             let s = self.file_jobs.status.lock();
-            (s.label.clone(), s.done, s.total)
+            (s.label.clone(), s.done, s.total, s.stoppable, s.stopping, s.seq)
         };
         let more = self.file_jobs.queued.saturating_sub(1);
+        let mut stop = false;
         egui::Area::new(egui::Id::unique("file_job_progress"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
-            .interactable(false)
+            .interactable(stoppable)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -2085,12 +2173,20 @@ impl App {
                             text += &format!(" ({more} more queued)");
                         }
                         ui.label(RichText::new(text).color(p.text));
+                        if stopping {
+                            ui.label(RichText::new("Stopping...").color(p.muted));
+                        } else if stoppable && ui.button("Stop").clicked() {
+                            stop = true;
+                        }
                     });
                     if total > 1 {
                         ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(220.0));
                     }
                 });
             });
+        if stop {
+            self.file_jobs.stop(seq);
+        }
     }
 
     fn finish_transfer(&mut self, done: Vec<(PathBuf, PathBuf)>, errs: Vec<String>, dest: PathBuf, do_move: bool, folders: usize) {
@@ -2877,6 +2973,7 @@ impl App {
         keymap::set_context(match self.mode {
             Mode::Viewer => KeyMode::Viewer,
             Mode::Compare => KeyMode::Compare,
+            Mode::Slideshow => KeyMode::Slideshow,
             _ => KeyMode::Browser,
         });
         self.track_window_focus(ctx);
@@ -3224,19 +3321,55 @@ impl App {
                 None => {}
             }
         }
-        if let Some(Confirm::Delete { files, permanent }) = &self.confirm {
-            let (files, permanent) = (files.clone(), *permanent);
+        if let Some(Confirm::Delete { files, permanent, dont_ask }) = &mut self.confirm {
+            let permanent = *permanent;
             let what = if files.len() == 1 { format!("\"{}\"", crate::ui::viewer::file_name(&files[0])) } else { format!("{} items", files.len()) };
             let body = if permanent {
                 format!("Delete {what} permanently? This drive has no Recycle Bin, so this cannot be undone.")
             } else {
                 format!("Move {what} to the Recycle Bin?")
             };
-            // Red, but Enter still confirms when the Recycle Bin can undo it (as in Explorer).
-            match widgets::show_confirm_with(ctx, if permanent { "Delete permanently" } else { "Delete" }, &body, "Delete", widgets::ButtonKind::Danger, !permanent, &p) {
+            let mut choice: Option<bool> = None;
+            widgets::modal(ctx, egui::Id::unique(("confirm", "delete")), 400.0, |ui| {
+                widgets::modal_title(ui, if permanent { "Delete permanently" } else { "Delete" });
+                widgets::modal_body(ui, &body);
+                // Recycle Bin deletes can be undone, so they may stop asking; permanent ones always ask.
+                if !permanent {
+                    ui.add_space(10.0);
+                    widgets::checkbox(ui, dont_ask, dont_ask_delete_text(&Command::Undo.shortcut()));
+                }
+                if let Some(r) = widgets::dialog_buttons(ui, &p, "Cancel", "Delete", widgets::ButtonKind::Danger, true) {
+                    choice = Some(r);
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    choice = Some(false);
+                } else if !permanent && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    // Red, but Enter still confirms when the Recycle Bin can undo it (as in Explorer).
+                    choice = Some(true);
+                }
+            });
+            match choice {
                 Some(true) => {
-                    self.confirm = None;
-                    self.delete_files(files);
+                    if let Some(Confirm::Delete { files, permanent, dont_ask }) = self.confirm.take() {
+                        if dont_ask && !permanent {
+                            self.core.settings.confirm_delete = false;
+                            self.core.settings.save();
+                        }
+                        self.delete_files(files);
+                    }
+                }
+                Some(false) => self.confirm = None,
+                None => {}
+            }
+        }
+        if let Some(Confirm::Wallpaper { path, .. }) = &self.confirm {
+            let body = format!("Set \"{}\" as the desktop wallpaper?", crate::ui::viewer::file_name(path));
+            match widgets::show_confirm_with(ctx, "Set as wallpaper", &body, "Set wallpaper", widgets::ButtonKind::Primary, true, &p) {
+                Some(true) => {
+                    if let Some(Confirm::Wallpaper { path, as_is, img }) = self.confirm.take() {
+                        // Decoding, encoding and Windows taking the picture take a while: off the UI thread.
+                        self.file_jobs.submit("Setting the wallpaper", wallpaper_job(path, as_is, img));
+                    }
                 }
                 Some(false) => self.confirm = None,
                 None => {}
@@ -3929,9 +4062,14 @@ impl eframe::App for App {
             self.browser.mark_resort();
         }
         self.core.thumbs.begin_frame();
+        if self.core.tags.poll() | self.core.orders.poll() {
+            // Sorted or filtered by tags, or arranged by hand: sort again.
+            self.browser.mark_resort();
+        }
         let was_loading = self.browser.loading;
         self.browser.tick(&mut self.core);
         if was_loading && !self.browser.loading {
+            self.after_listing();
             self.sync_viewer_list();
         }
         // Single instance: open a file/folder another `lumen.exe` launch forwarded
@@ -3990,7 +4128,7 @@ impl eframe::App for App {
             self.finish_file_job(res);
         }
         if self.last_save.elapsed().as_secs() > 5 {
-            // Serialized here, written to disk on the background writer.
+            // Serialized and written to disk on the background writer.
             self.core.tags.save_in_background();
             self.core.orders.save_in_background();
             self.last_save = Instant::now();
@@ -4401,7 +4539,9 @@ impl eframe::App for App {
         // its 12 pt gap) of the viewer, compare and video modes.
         self.core.toasts.set_bottom(if self.mode == Mode::Browser { 44.0 } else { 84.0 });
         if let Some(id) = self.core.toasts.show(&ctx, &p) {
-            self.undo_tags_by_id(id);
+            if !self.undo_wallpaper_by_id(id) {
+                self.undo_tags_by_id(id);
+            }
         }
         self.was_editing = ctx.text_edit_focused();
         crate::devhook::prof("ui_total", frame_start);
@@ -4651,6 +4791,12 @@ struct JobStatus {
     label: String,
     done: usize,
     total: usize,
+    /// The job checks for Stop between files (the card shows a Stop button).
+    stoppable: bool,
+    /// Stop was pressed.
+    stopping: bool,
+    /// Which job this is (Stop applies to the job the card showed).
+    seq: u64,
 }
 
 /// What a finished background file job hands back to the UI thread.
@@ -4668,11 +4814,13 @@ enum JobResult {
     Restore { files: Vec<DeletedItem>, res: crate::recycle::Restored },
     /// Moved or renamed items put back (undo of `label`, `total` items):
     /// `done` as (where each was, where it is again), `errs` as (name, why).
-    UndoMoves { label: String, total: usize, done: Vec<(PathBuf, PathBuf)>, errs: Vec<(String, String)> },
+    /// `left`: the moves not undone (stopped part way), to undo next time.
+    UndoMoves { label: String, total: usize, done: Vec<(PathBuf, PathBuf)>, errs: Vec<(String, String)>, left: Vec<(PathBuf, PathBuf)> },
     /// Rotated / flipped `files` turned back (undo of `label`): how many,
     /// those restored with their stamp before the change and now, and the
     /// ones left as they were (name, why).
-    UndoTransform { label: String, files: Vec<PathBuf>, ok: usize, restored: Vec<(PathBuf, fileops::FileStamp, Option<fileops::FileStamp>)>, errs: Vec<(String, String)> },
+    /// `left`: the files not restored (stopped part way), to undo next time.
+    UndoTransform { label: String, files: Vec<PathBuf>, ok: usize, restored: Vec<(PathBuf, fileops::FileStamp, Option<fileops::FileStamp>)>, errs: Vec<(String, String)>, t: Option<Transform>, left: Vec<Transformed> },
     /// The save `App::saving` describes is done.
     Saved(Result<(), String>),
     Panicked(String),
@@ -4680,14 +4828,40 @@ enum JobResult {
     Message { ok: bool, text: String },
     /// Text for the clipboard (OCR).
     CopyText(String),
+    /// The clipboard's picture, saved as a new PNG at `path` (`open`: show it in the viewer).
+    PastedImage { path: PathBuf, open: bool },
+    /// The job `label` was stopped part way; `inner` is what it did.
+    Stopped { label: String, inner: Box<JobResult> },
+    /// Stopped before it did anything to report.
+    Nothing,
+    /// The desktop wallpaper changed; `previous` puts the one before it back.
+    WallpaperSet { previous: Option<fileops::Wallpaper> },
 }
 
 struct JobProgress {
     status: Arc<Mutex<JobStatus>>,
     ctx: egui::Context,
+    /// Set by the Stop button.
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JobProgress {
+    #[cfg(test)]
+    fn for_test() -> Self {
+        JobProgress { status: Default::default(), ctx: egui::Context::default(), stop: Default::default() }
+    }
+
+    /// The job looks at [`Self::stopped`] between files: offer Stop on the card.
+    fn can_stop(&self) {
+        self.status.lock().stoppable = true;
+        self.ctx.request_repaint();
+    }
+
+    /// Stop was pressed, or Lumen is closing: stop before the next file.
+    fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::SeqCst) || fileops::copies_cancelled()
+    }
+
     fn set(&self, done: usize, total: usize) {
         {
             let mut s = self.status.lock();
@@ -4706,6 +4880,8 @@ struct FileJobs {
     tx: Sender<(String, FileJob)>,
     rx: Receiver<JobResult>,
     status: Arc<Mutex<JobStatus>>,
+    /// Stop for the job running now (cleared when the next one starts).
+    stop: Arc<std::sync::atomic::AtomicBool>,
     /// Submitted jobs whose result has not been handled yet.
     queued: usize,
 }
@@ -4715,12 +4891,22 @@ impl FileJobs {
         let (tx, jobs) = crossbeam_channel::unbounded::<(String, FileJob)>();
         let (res_tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(Mutex::new(JobStatus::default()));
-        let st = status.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (st, stop_flag) = (status.clone(), stop.clone());
         let spawned = std::thread::Builder::new().name("lumen-file-jobs".into()).spawn(move || {
-            for (label, job) in jobs {
-                *st.lock() = JobStatus { label: label.clone(), done: 0, total: 0 };
-                let progress = JobProgress { status: st.clone(), ctx: ctx.clone() };
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&progress))).unwrap_or(JobResult::Panicked(label));
+            use std::sync::atomic::Ordering;
+            for (seq, (label, job)) in (1u64..).zip(jobs) {
+                {
+                    let mut s = st.lock();
+                    *s = JobStatus { label: label.clone(), seq, ..Default::default() };
+                    stop_flag.store(false, Ordering::SeqCst);
+                    fileops::allow_copies();
+                }
+                let progress = JobProgress { status: st.clone(), ctx: ctx.clone(), stop: stop_flag.clone() };
+                let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&progress))).unwrap_or_else(|_| JobResult::Panicked(label.clone()));
+                if stop_flag.load(Ordering::SeqCst) && !matches!(res, JobResult::Panicked(_)) {
+                    res = JobResult::Stopped { label, inner: Box::new(res) };
+                }
                 if res_tx.send(res).is_err() {
                     break;
                 }
@@ -4730,7 +4916,18 @@ impl FileJobs {
         if let Err(e) = spawned {
             log::error!("cannot start the file job thread: {e}");
         }
-        FileJobs { tx, rx, status, queued: 0 }
+        FileJobs { tx, rx, status, stop, queued: 0 }
+    }
+
+    /// Stop job `seq` (if it still runs) before its next file; a file
+    /// being copied is cut short and removed.
+    fn stop(&self, seq: u64) {
+        let mut s = self.status.lock();
+        if s.seq == seq {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            fileops::stop_copy();
+            s.stopping = true;
+        }
     }
 
     /// Queue `job`; false when the worker is not running.
@@ -4746,9 +4943,13 @@ impl FileJobs {
 /// Inspect `files` one by one and write one CSV row per file to `dest`.
 fn metadata_csv_job(files: Vec<PathBuf>, dest: PathBuf) -> FileJob {
     Box::new(move |pr| {
+        pr.can_stop();
         let total = files.len();
         let mut found = Vec::with_capacity(total);
         for (i, f) in files.iter().enumerate() {
+            if pr.stopped() {
+                return JobResult::Nothing;
+            }
             pr.set(i, total);
             let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             found.push((name, lumen_core::inspect::inspect_file(f)));
@@ -4767,17 +4968,21 @@ fn metadata_csv_job(files: Vec<PathBuf>, dest: PathBuf) -> FileJob {
 /// Copy or move `files` into `dest` one by one, reporting progress.
 fn transfer_job(files: Vec<PathBuf>, dest: PathBuf, do_move: bool) -> FileJob {
     Box::new(move |pr| {
+        pr.can_stop();
         let total = files.len();
         let (mut done, mut errs) = (Vec::new(), Vec::new());
         for (i, f) in files.iter().enumerate() {
-            // Lumen is closing: stop between files (the one being copied is dropped).
-            if fileops::copies_cancelled() {
+            // Stopped, or Lumen is closing: stop between files (the one being copied is dropped).
+            if pr.stopped() {
                 break;
             }
             pr.set(i, total);
             let (d, e) = fileops::transfer(std::slice::from_ref(f), &dest, do_move);
             done.extend(d);
-            errs.extend(e);
+            // An item cut short by Stop is not a failure to report.
+            if !pr.stopped() {
+                errs.extend(e);
+            }
         }
         let folders = done.iter().filter(|(_, to)| to.is_dir()).count();
         JobResult::Transfer { done, errs, dest, do_move, folders }
@@ -4808,7 +5013,13 @@ fn rotate_job(jpegs: Vec<PathBuf>, others: Vec<PathBuf>, t: Transform, jpeg_qual
             Some(b)
         };
         let (mut trimmed, mut gain_maps) = (Vec::new(), 0);
+        if total > 1 {
+            pr.can_stop();
+        }
         for (i, p) in jpegs.iter().enumerate() {
+            if pr.stopped() {
+                break;
+            }
             pr.set(i, total);
             let before = keep(p);
             let was = fileops::FileStamp::of(p);
@@ -4824,6 +5035,9 @@ fn rotate_job(jpegs: Vec<PathBuf>, others: Vec<PathBuf>, t: Transform, jpeg_qual
             }
         }
         for (i, p) in others.iter().enumerate() {
+            if pr.stopped() {
+                break;
+            }
             pr.set(jpegs.len() + i, total);
             let name = crate::ui::viewer::file_name(p);
             let ext = crate::formats::ext_of(p);
@@ -4909,22 +5123,29 @@ fn gain_map_note(n: usize) -> String {
 /// the last moved first. Across drives that copies it back.
 fn undo_moves_job(label: String, moves: Vec<(PathBuf, PathBuf)>) -> FileJob {
     Box::new(move |pr| {
+        pr.can_stop();
         let total = moves.len();
         let (mut done, mut errs) = (Vec::new(), Vec::new());
-        for (i, (orig, cur)) in moves.iter().rev().enumerate() {
-            // Lumen is closing: stop between items (the one being copied is dropped).
-            if fileops::copies_cancelled() {
+        // The last `left` moves (counted from the start) are not undone yet.
+        let mut left = total;
+        for (orig, cur) in moves.iter().rev() {
+            // Stopped, or Lumen is closing: stop between items (the one being copied is dropped).
+            if pr.stopped() {
                 break;
             }
-            pr.set(i, total);
+            pr.set(total - left, total);
             match fileops::move_path(cur, orig) {
                 Ok(()) => done.push((cur.clone(), orig.clone())),
+                // Cut short by Stop: it is still to undo.
+                Err(_) if pr.stopped() => break,
                 Err(e) => errs.push((crate::ui::viewer::file_name(cur), e.root_cause().to_string())),
             }
+            left -= 1;
         }
         // In the order they were moved (the first one gets the focus).
         done.reverse();
-        JobResult::UndoMoves { label, total, done, errs }
+        let left = moves[..left].to_vec();
+        JobResult::UndoMoves { label, total, done, errs, left }
     })
 }
 
@@ -4932,9 +5153,16 @@ fn undo_moves_job(label: String, moves: Vec<(PathBuf, PathBuf)>) -> FileJob {
 /// `files` (`label`).
 fn undo_transform_job(label: String, t: Option<Transform>, files: Vec<Transformed>) -> FileJob {
     Box::new(move |pr| {
+        pr.can_stop();
         let total = files.len();
         let (mut ok, mut restored, mut errs) = (0, Vec::new(), Vec::new());
+        let mut files = files;
+        let mut cut = total;
         for (i, f) in files.iter().enumerate() {
+            if pr.stopped() {
+                cut = i;
+                break;
+            }
             pr.set(i, total);
             match restore_transformed(f, t) {
                 Ok(()) => {
@@ -4946,9 +5174,10 @@ fn undo_transform_job(label: String, t: Option<Transform>, files: Vec<Transforme
                 Err(e) => errs.push((crate::ui::viewer::file_name(&f.path), e.to_string())),
             }
         }
+        let left = files.split_off(cut);
         // (The kept contents, up to the undo budget, are freed here.)
         let files = files.into_iter().map(|f| f.path).collect();
-        JobResult::UndoTransform { label, files, ok, restored, errs }
+        JobResult::UndoTransform { label, files, ok, restored, errs, t, left }
     })
 }
 
@@ -5011,32 +5240,66 @@ fn copy_image_job(img: Option<Arc<image::RgbaImage>>, path: PathBuf) -> FileJob 
     })
 }
 
+/// Paste: the clipboard's picture saved as a new PNG in `dir`, named for
+/// the time (`open`: shown in the viewer after).
+fn paste_image_job(dir: PathBuf, open: bool) -> FileJob {
+    Box::new(move |_| {
+        let img = match fileops::paste_image_from_clipboard() {
+            Ok(img) => img,
+            Err(e) => return JobResult::Message { ok: false, text: e.to_string() },
+        };
+        let name = chrono::Local::now().format("Pasted %Y-%m-%d %H%M%S.png").to_string();
+        let path = fileops::unique_path(&dir.join(name));
+        let opts = SaveOptions { format: crate::formats::SaveFormat::Png, ..Default::default() };
+        match crate::encode::save(&img, &path, &opts) {
+            Ok(()) => JobResult::PastedImage { path, open },
+            Err(e) => JobResult::Message { ok: false, text: format!("Could not save the clipboard image: {e}") },
+        }
+    })
+}
+
 /// Set as wallpaper: the file at `path` as it is (`as_is`: a JPEG, PNG or
 /// BMP), else `img` or the decoded file, written as a JPEG in Lumen's data
-/// folder first.
+/// folder first. The wallpaper before it is read first, for Undo.
 fn wallpaper_job(path: PathBuf, as_is: bool, img: Option<Arc<image::RgbaImage>>) -> FileJob {
     Box::new(move |_| {
+        let dir = crate::settings::data_dir();
+        let previous = fileops::current_wallpaper(&dir.join("previous wallpaper.jpg")).ok();
         let target = if as_is {
             Ok(path)
         } else {
             job_image(img, &path).and_then(|img| {
-                let dir = crate::settings::data_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let out = dir.join("wallpaper.jpg");
+                let out = fileops::wallpaper_file(&dir, &previous.clone().unwrap_or_default());
                 let opts = SaveOptions { jpeg_quality: 95, ..Default::default() };
                 crate::encode::save(&img, &out, &opts).map(|()| out).map_err(|e| e.to_string())
             })
         };
         match target.and_then(|t| fileops::set_wallpaper(&t, 0).map_err(|e| e.to_string())) {
-            Ok(()) => JobResult::Message { ok: true, text: "Desktop wallpaper set".into() },
+            Ok(()) => JobResult::WallpaperSet { previous },
             Err(text) => JobResult::Message { ok: false, text },
         }
     })
 }
 
+/// The delete question's checkbox: "Don't ask again (Ctrl+Z brings files back)".
+fn dont_ask_delete_text(undo_keys: &str) -> String {
+    match undo_keys.split(" / ").next().filter(|k| !k.is_empty()) {
+        Some(k) => format!("Don't ask again ({k} brings files back)"),
+        None => "Don't ask again".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_question_names_the_undo_key() {
+        assert_eq!(dont_ask_delete_text("Ctrl+Z"), "Don't ask again (Ctrl+Z brings files back)");
+        assert_eq!(dont_ask_delete_text("Ctrl+Z / Alt+Backspace"), "Don't ask again (Ctrl+Z brings files back)");
+        assert_eq!(dont_ask_delete_text(""), "Don't ask again");
+    }
 
     #[test]
     fn edited_copy_names() {
@@ -5070,10 +5333,11 @@ mod tests {
         // moved too but is gone now.
         std::fs::write(d.join("to").join("b.jpg"), b"a").unwrap();
         let moves = vec![(d.join("a.jpg"), d.join("b.jpg")), (d.join("b.jpg"), d.join("to").join("b.jpg")), (d.join("c.jpg"), d.join("to").join("c.jpg"))];
-        let progress = JobProgress { status: Arc::new(Mutex::new(JobStatus::default())), ctx: egui::Context::default() };
+        let progress = JobProgress::for_test();
         match undo_moves_job("Move".into(), moves)(&progress) {
-            JobResult::UndoMoves { label, total, done, errs } => {
+            JobResult::UndoMoves { label, total, done, errs, left } => {
                 assert_eq!((label.as_str(), total), ("Move", 3));
+                assert!(left.is_empty());
                 assert_eq!(done, vec![(d.join("b.jpg"), d.join("a.jpg")), (d.join("to").join("b.jpg"), d.join("b.jpg"))]);
                 assert_eq!(errs.len(), 1);
                 assert_eq!(errs[0].0, "c.jpg");
@@ -5082,6 +5346,34 @@ mod tests {
         }
         assert_eq!(std::fs::read(d.join("a.jpg")).unwrap(), b"a");
         assert!(!d.join("b.jpg").exists() && !d.join("to").join("b.jpg").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Stop before the first item: nothing is copied, and an undo of moves
+    /// keeps every move to undo next time.
+    #[test]
+    fn stopped_jobs_leave_the_rest() {
+        let d = std::env::temp_dir().join(format!("lumen-stop-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("to")).unwrap();
+        std::fs::write(d.join("a.jpg"), b"a").unwrap();
+        let progress = JobProgress::for_test();
+        progress.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        match transfer_job(vec![d.join("a.jpg")], d.join("to"), false)(&progress) {
+            JobResult::Transfer { done, errs, .. } => assert!(done.is_empty() && errs.is_empty()),
+            _ => panic!("not a transfer"),
+        }
+        assert!(!d.join("to").join("a.jpg").exists());
+        let moves = vec![(d.join("x.jpg"), d.join("a.jpg"))];
+        match undo_moves_job("Rename".into(), moves.clone())(&progress) {
+            JobResult::UndoMoves { done, left, .. } => {
+                assert!(done.is_empty());
+                assert_eq!(left, moves);
+            }
+            _ => panic!("not an undo of moves"),
+        }
+        assert!(d.join("a.jpg").exists());
+        assert!(progress.status.lock().stoppable);
         let _ = std::fs::remove_dir_all(&d);
     }
 

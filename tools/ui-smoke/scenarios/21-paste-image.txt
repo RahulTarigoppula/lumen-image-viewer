@@ -1,0 +1,19 @@
+# Paste a picture from the clipboard: read and saved as a PNG off the UI
+# thread, then selected in the browser (or opened, in the viewer).
+open {media}\BgOps\Pictures\gradient_16x9.png
+wait 2500
+run CopyImage
+wait 1500
+open {media}\BgOps\Moved
+wait 2000
+key Ctrl+V
+wait 2000
+shot pasted_in_browser.png
+state
+# In the viewer the pasted picture is saved next to the photo and shown.
+open {media}\BgOps\Pictures\portrait_tall.jpg
+wait 2500
+run PasteImage
+wait 3000
+shot pasted_in_viewer.png
+state
