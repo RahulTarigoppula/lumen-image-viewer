@@ -1,0 +1,63 @@
+# Keys that mean the same in the viewer, Compare and the slideshow (Lumen
+# keys): V pixel values, O inspect view, G histogram; H and V no longer flip.
+# Set as wallpaper asks first and offers Undo; the delete question has a
+# "Don't ask again" box.
+open {media}\RoundA\DeviceX\scene_01.jpg
+wait 3000
+key V
+hover 640 400
+wait 800
+shot viewer_pixel_values.png
+key V
+key O
+wait 2000
+shot viewer_inspect.png
+# Seven more steps back to Off (no gain map in this photo).
+key O
+key O
+key O
+key O
+key O
+key O
+key O
+wait 800
+key G
+wait 1500
+shot viewer_histogram.png
+key G
+# H does nothing now (no flip written to the file).
+key H
+wait 1500
+shot viewer_h_does_nothing.png
+state
+# Ctrl+W is no longer the wallpaper in the Lumen keys.
+key Ctrl+W
+wait 800
+shot viewer_ctrl_w_nothing.png
+run SetWallpaper
+wait 800
+shot wallpaper_confirm.png
+key Enter
+wait 4000
+shot wallpaper_set_undo.png
+run Delete
+wait 800
+shot delete_confirm.png
+key Escape
+wait 500
+# The slideshow's keys come from the keymap: its help lists them.
+run Slideshow
+wait 3000
+key H
+wait 800
+shot slideshow_help.png
+key Escape
+key Escape
+wait 1500
+run ShortcutsHelp
+wait 1000
+type slideshow
+wait 800
+shot shortcuts_slideshow.png
+key Escape
+wait 500
