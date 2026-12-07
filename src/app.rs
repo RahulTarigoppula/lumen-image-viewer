@@ -414,7 +414,7 @@ impl App {
         crate::devhook::mark("theme");
 
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let mut loader = Loader::new(ctx.clone(), (cores / 4).clamp(2, 4));
+        let mut loader = Loader::new(ctx.clone(), (cores / 2).clamp(2, 6));
         loader.budget_bytes = settings.cache_budget_mb.max(256) << 20;
         loader.opts.lock().color_manage = settings.color_manage;
         let thumbs = ThumbService::new(ctx.clone(), cores.saturating_sub(2).clamp(2, 12), crate::settings::cache_dir().join("thumbs"));

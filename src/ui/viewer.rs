@@ -2135,10 +2135,10 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
                     self.stat_cache.request(&self.list[i], ui.ctx());
                 }
             }
-            // Requested farthest first: the newest request is served first, so the
-            // current image and its neighbours come before the margins.
+            // Requested nearest first: the first request in a frame is served first,
+            // so the current image and its neighbours come before the margins.
             let mut thumbs = vec![FilmThumb::Pending; want.len()];
-            for &i in order.iter().rev() {
+            for &i in order.iter() {
                 if let Some(key) = &keys[i - want.start] {
                     thumbs[i - want.start] = match core.thumbs.get(key) {
                         Thumb::Ready(t) => FilmThumb::Ready(t.tex.id(), t.tex.size_vec2()),

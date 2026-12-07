@@ -13,7 +13,8 @@ use crate::settings::{BrowserView, SortKey, ThumbCaption};
 use crate::thumbs::{Thumb, ThumbKey};
 use crossbeam_channel::Receiver;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -131,6 +132,42 @@ pub struct Browser {
     cut: HashSet<PathBuf>,
     cut_seq: u32,
     cut_checked: Instant,
+    /// Grid captions as shortened to fit their cells (measuring text for
+    /// hundreds of cells every frame is slow).
+    fitted: RefCell<FittedCaptions>,
+}
+
+/// Captions fitted to a cell width at a scale: the name with its middle left
+/// out when too long, and the details line chosen to fit. Cleared when the
+/// folder changes, and once many widths (a window being resized) or entries
+/// have piled up.
+#[derive(Default)]
+struct FittedCaptions {
+    /// (width in 1/8 points, pixels per point, details line) -> text -> shown.
+    maps: HashMap<(u32, u32, bool), HashMap<String, String>>,
+    entries: usize,
+}
+
+impl FittedCaptions {
+    /// `text` as `fit` shortens it for `width` points at `ppp`, measured once.
+    fn get(&mut self, width: f32, ppp: f32, details: bool, text: &str, fit: impl FnOnce() -> String) -> String {
+        let key = ((width.max(0.0) * 8.0).round() as u32, ppp.to_bits(), details);
+        if let Some(s) = self.maps.get(&key).and_then(|m| m.get(text)) {
+            return s.clone();
+        }
+        if (self.maps.len() >= 16 && !self.maps.contains_key(&key)) || self.entries >= 50_000 {
+            self.clear();
+        }
+        let s = fit();
+        self.maps.entry(key).or_default().insert(text.to_string(), s.clone());
+        self.entries += 1;
+        s
+    }
+
+    fn clear(&mut self) {
+        self.maps.clear();
+        self.entries = 0;
+    }
 }
 
 impl Browser {
@@ -181,6 +218,7 @@ impl Browser {
             band: None,
             grid_origin: Pos2::ZERO,
             peek: FolderPeek::new(),
+            fitted: RefCell::default(),
         }
     }
 
@@ -194,6 +232,7 @@ impl Browser {
             self.filter.clear();
             // A whole tree can be huge: "Include subfolders" is for the folder it was turned on in.
             self.recursive = false;
+            self.fitted.get_mut().clear();
         }
         self.folder = folder.clone();
         self.loading = true;
@@ -1231,7 +1270,9 @@ impl Browser {
         // Files dragged in from another program: the folder tiles on screen.
         let os = self.os_drop.clone();
         let mut zones: Vec<(Rect, Zone)> = Vec::new();
+        let mut shown = 0..0;
         let out = scroll.show_rows(ui, cell.y, rows, |ui, range| {
+            shown = range.clone();
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for row in range {
                 ui.horizontal(|ui| {
@@ -1292,9 +1333,7 @@ impl Browser {
                             }
                         }
                         // A folder's tooltip would only repeat its caption.
-                        let folder_tip_redundant = entry.is_folder()
-                            && captions != ThumbCaption::None
-                            && ui.painter().layout_no_wrap(entry.name.clone(), FontId::proportional(CAPTION_NAME), p.text).size().x <= cell.x - 16.0;
+                        let folder_tip_redundant = entry.is_folder() && captions != ThumbCaption::None && self.fit_name(ui, &entry.name, cell.x - 16.0) == entry.name;
                         if !tips || folder_tip_redundant {
                             continue;
                         }
@@ -1317,6 +1356,7 @@ impl Browser {
                 });
             }
         });
+        self.prefetch_thumbs(core, shown, rows, cols);
         self.grid_origin = out.inner_rect.min - out.state.clamped_offset();
         self.drop_zones.append(&mut zones);
         self.rubber_band(ui, &bg, cell, cols, &p);
@@ -1503,6 +1543,29 @@ impl Browser {
         }
     }
 
+    /// A grid caption's name shortened in the middle to fit `width` (measured
+    /// once per name and cell width).
+    fn fit_name(&self, ui: &Ui, name: &str, width: f32) -> String {
+        self.fitted.borrow_mut().get(width, ui.ctx().pixels_per_point(), false, name, || super::compare::middle_ellipsis(ui, name, &FontId::proportional(CAPTION_NAME), width))
+    }
+
+    /// Ask for the thumbnails of about a screen of rows below `shown` and half a
+    /// screen above, nearest first. Called after the visible cells: a later
+    /// request in a frame is served later, so the screen in view comes first.
+    fn prefetch_thumbs(&self, core: &mut Core, shown: std::ops::Range<usize>, rows: usize, cols: usize) {
+        let page = shown.len().max(1);
+        let below = shown.end..(shown.end + page).min(rows);
+        let above = shown.start.saturating_sub(page.div_ceil(2))..shown.start;
+        for row in below.chain(above.rev()) {
+            for &e in self.items.iter().skip(row * cols).take(cols) {
+                let entry = &self.entries[e];
+                if !entry.is_folder() {
+                    let _ = core.thumbs.get(&ThumbKey::new(&entry.path, entry.size, entry.modified));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_cell(&self, ui: &mut Ui, core: &mut Core, entry: &Entry, rect: Rect, ts: f32, pad: f32, captions: ThumbCaption, selected: bool, focused: bool, sole_selection: bool, hovered: bool, cut: bool, p: &Palette) {
         if !ui.is_rect_visible(rect) {
@@ -1631,7 +1694,7 @@ impl Browser {
             // One line; a long name loses its middle, so its start and its
             // extension stay readable (the tooltip has the whole name).
             let font = FontId::proportional(CAPTION_NAME);
-            let shown = super::compare::middle_ellipsis(ui, &entry.name, &font, name_rect.width());
+            let shown = self.fit_name(ui, &entry.name, name_rect.width());
             let galley = ui.painter().layout_no_wrap(shown, font, p.text);
             let painter = ui.painter().with_clip_rect(Rect::from_min_max(name_rect.min, Pos2::new(name_rect.max.x, name_rect.min.y + 17.0)));
             painter.galley(Pos2::new(name_rect.center().x - galley.size().x / 2.0, name_rect.min.y), galley, p.text);
@@ -1655,17 +1718,20 @@ impl Browser {
                 match d {
                     Some((w, h)) => {
                         // Narrow cells: drop the file size, then the dimensions.
-                        let font = FontId::proportional(text::CAPTION);
-                        let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), p.faint).size().x <= name_rect.width();
                         let full = format!("{w}×{h}  ·  {size}");
-                        let dims_only = format!("{w}×{h}");
-                        if fits(&full) {
-                            full
-                        } else if fits(&dims_only) {
-                            dims_only
-                        } else {
-                            size
-                        }
+                        let ppp = ui.ctx().pixels_per_point();
+                        self.fitted.borrow_mut().get(name_rect.width(), ppp, true, &full, || {
+                            let font = FontId::proportional(text::CAPTION);
+                            let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), p.faint).size().x <= name_rect.width();
+                            let dims_only = format!("{w}×{h}");
+                            if fits(&full) {
+                                full.clone()
+                            } else if fits(&dims_only) {
+                                dims_only
+                            } else {
+                                size
+                            }
+                        })
                     }
                     None => size,
                 }
@@ -2301,6 +2367,41 @@ mod selection_tests {
             }
             eprintln!("selection_totals 10k entries, {k} selected: {:.3} ms per frame", start.elapsed().as_secs_f64() * 1000.0 / n as f64);
         }
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::FittedCaptions;
+    use std::cell::Cell;
+
+    #[test]
+    fn captions_are_measured_once_per_width() {
+        let mut c = FittedCaptions::default();
+        let calls = Cell::new(0);
+        let fit = |s: &str| {
+            calls.set(calls.get() + 1);
+            format!("{s}!")
+        };
+        for _ in 0..3 {
+            assert_eq!(c.get(120.0, 1.0, false, "a.jpg", || fit("a")), "a!");
+        }
+        assert_eq!(calls.get(), 1);
+        // Float noise in a cell's width does not count as another width.
+        assert_eq!(c.get(120.0 + 1e-4, 1.0, false, "a.jpg", || fit("x")), "a!");
+        // Another width, scale or line is measured anew.
+        c.get(140.0, 1.0, false, "a.jpg", || fit("b"));
+        c.get(120.0, 1.5, false, "a.jpg", || fit("c"));
+        assert_eq!(c.get(120.0, 1.0, true, "a.jpg", || fit("d")), "d!");
+        assert_eq!(calls.get(), 4);
+        // Resizing through many widths does not grow without end.
+        for w in 0..100 {
+            c.get(200.0 + w as f32, 1.0, false, "a.jpg", || fit("e"));
+        }
+        assert!(c.maps.len() <= 16);
+        c.clear();
+        c.get(120.0, 1.0, false, "a.jpg", || fit("f"));
+        assert_eq!(calls.get(), 105);
     }
 }
 
