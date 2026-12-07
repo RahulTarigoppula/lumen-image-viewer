@@ -547,6 +547,14 @@ impl Viewer {
         self.stat_cache.get(path).map(|(size, mtime)| ThumbKey::new(path, size, mtime))
     }
 
+    /// File sizes and dates already known (from the browser's listing), so
+    /// stepping to a file needs no file access for its thumbnail key.
+    pub fn seed_stats<'a>(&mut self, stats: impl IntoIterator<Item = (&'a Path, u64, Option<std::time::SystemTime>)>) {
+        for (p, size, mtime) in stats {
+            self.stat_cache.map.insert(p.to_path_buf(), (size, mtime));
+        }
+    }
+
     /// Drop cached file stats after the file changed on disk.
     pub fn forget_stat(&mut self, path: &Path) {
         self.stat_cache.remove(path);

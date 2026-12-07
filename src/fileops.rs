@@ -306,6 +306,9 @@ fn disk_name(_path: &Path) -> Option<std::ffi::OsString> {
 /// stops (CopyFileExW polls this flag and deletes its partial file) and no
 /// further copy starts.
 static CANCEL_COPIES: AtomicI32 = AtomicI32::new(0);
+/// Set to stop the copy in progress (Stop on the progress card, or Lumen
+/// quitting): CopyFileExW polls it. Cleared when the next file job starts.
+static STOP_COPY: AtomicI32 = AtomicI32::new(0);
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Staging folders of the copies in progress (see [`copy_into_place`]).
 static STAGING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -317,6 +320,31 @@ fn staging() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
 /// Stop the copy in progress and refuse new ones (Lumen is quitting).
 pub fn cancel_copies() {
     CANCEL_COPIES.store(1, Ordering::SeqCst);
+    STOP_COPY.store(1, Ordering::SeqCst);
+}
+
+/// Stop the copy in progress (the user stopped the file job); the partial
+/// file is removed.
+pub fn stop_copy() {
+    STOP_COPY.store(1, Ordering::SeqCst);
+}
+
+/// Let copies run again after [`stop_copy`] (a new file job starts), unless
+/// Lumen is quitting.
+pub fn allow_copies() {
+    if !copies_cancelled() {
+        STOP_COPY.store(0, Ordering::SeqCst);
+    }
+}
+
+fn copy_stopped() -> Option<io::Error> {
+    if copies_cancelled() {
+        Some(io::Error::new(io::ErrorKind::Interrupted, "stopped because Lumen is closing"))
+    } else if STOP_COPY.load(Ordering::SeqCst) != 0 {
+        Some(io::Error::new(io::ErrorKind::Interrupted, "stopped"))
+    } else {
+        None
+    }
 }
 
 pub fn copies_cancelled() -> bool {
@@ -337,8 +365,8 @@ pub fn remove_partial_copies() -> usize {
 /// renamed to `dst` once complete, so a copy that fails or is cut short when
 /// Lumen quits never leaves a partial file under the real name.
 fn copy_into_place(src: &Path, dst: &Path) -> io::Result<()> {
-    if copies_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped because Lumen is closing"));
+    if let Some(e) = copy_stopped() {
+        return Err(e);
     }
     let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
         return Err(io::Error::other("invalid destination"));
@@ -355,8 +383,8 @@ fn copy_into_place(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn copy_any(src: &Path, dst: &Path) -> io::Result<()> {
-    if copies_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped because Lumen is closing"));
+    if let Some(e) = copy_stopped() {
+        return Err(e);
     }
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
@@ -371,11 +399,12 @@ fn copy_any(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Copy one file (attributes and times included, as `std::fs::copy`); it
-/// stops early, removing the partial file, once [`cancel_copies`] is called.
+/// stops early, removing the partial file, once [`cancel_copies`] or
+/// [`stop_copy`] is called.
 #[cfg(windows)]
 fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{CopyFileExW, COPY_FILE_FAIL_IF_EXISTS};
-    let cancel = CANCEL_COPIES.as_ptr() as *mut windows::core::BOOL;
+    let cancel = STOP_COPY.as_ptr() as *mut windows::core::BOOL;
     // SAFETY: valid NUL-terminated wide paths for the call's duration; the
     // cancel flag is a static i32 (BOOL) that outlives the call.
     unsafe { CopyFileExW(&win_path(src), &win_path(dst), None, None, Some(cancel), COPY_FILE_FAIL_IF_EXISTS) }.map_err(io_error)
@@ -568,6 +597,15 @@ pub fn paste_image_from_clipboard() -> Result<image::RgbaImage> {
     let data = cb.get_image().map_err(|_| anyhow!("The clipboard doesn't contain an image"))?;
     image::RgbaImage::from_raw(data.width as u32, data.height as u32, data.bytes.into_owned())
         .ok_or_else(|| anyhow!("Invalid clipboard image"))
+}
+
+/// The clipboard holds a picture: a cheap check (the clipboard is not
+/// opened or read), so the UI can answer at once when there is none.
+pub fn clipboard_has_image() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5};
+    // SAFETY: plain queries; the clipboard is not opened.
+    [CF_DIB.0, CF_DIBV5.0, CF_BITMAP.0].iter().any(|&f| unsafe { IsClipboardFormatAvailable(u32::from(f)) }.is_ok())
 }
 
 pub fn copy_text(text: &str) {
