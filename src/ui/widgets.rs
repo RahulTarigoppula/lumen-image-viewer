@@ -16,7 +16,7 @@
 //! | Segmented control | [`segmented`], [`segmented_value`], [`segmented_with_tips`] |
 //! | Combo / collapsing carets | [`combo`], [`combo_caret`], [`collapse_caret`] |
 //! | Menu rows | [`menu_item`], [`menu_toggle`], [`menu_check`], [`submenu`] |
-//! | Shortcuts | [`keycap`], [`shortcut_keys`], [`paint_shortcut_keys`] |
+//! | Shortcuts | [`keycap`], [`shortcut_keys`], [`paint_shortcut_keys`], [`shortcut_sheet`] (a ? help sheet) |
 //! | Section label | [`section_title`] |
 //! | Notifications | [`Toasts`] |
 //!
@@ -1170,6 +1170,114 @@ pub fn paint_shortcut_keys(painter: &egui::Painter, p: &Palette, right_center: P
     right_center.x - x
 }
 
+/// One part of the keys column of a [`shortcut_sheet`] row.
+#[derive(Debug, PartialEq)]
+enum SheetKey {
+    /// A keycap ("Ctrl", "K", "Wheel").
+    Cap(String),
+    /// "+" between the keys of one chord.
+    Plus,
+    /// A separator between alternatives ("/", "or") or a range ("-").
+    Sep(String),
+}
+
+/// Splits a free-form keys text ("Ctrl+Z  /  Ctrl+Y", "0 - 5", "Double-click
+/// or F", "Left Right Up Down") into keycaps and separators. Words are split
+/// at ASCII spaces only, so a no-break space keeps "Wheel down" on one cap.
+/// "/" and "-" between two keys are separators, elsewhere they are keys.
+fn sheet_keys(s: &str) -> Vec<SheetKey> {
+    let words: Vec<&str> = s.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let after_key = matches!(out.last(), Some(SheetKey::Cap(_)));
+        let more = i + 1 < words.len();
+        if (*w == "/" || *w == "-" || *w == "or") && after_key && more {
+            out.push(SheetKey::Sep(w.to_string()));
+            continue;
+        }
+        let mut rest = *w;
+        for m in ["Ctrl+", "Alt+", "Shift+"] {
+            if rest.len() > m.len() {
+                if let Some(r) = rest.strip_prefix(m) {
+                    out.push(SheetKey::Cap(m.trim_end_matches('+').to_string()));
+                    out.push(SheetKey::Plus);
+                    rest = r;
+                }
+            }
+        }
+        out.push(SheetKey::Cap(rest.to_string()));
+    }
+    out
+}
+
+/// Lays out (and with `paint`, paints) a keys column left-aligned at
+/// `left_center` as keycaps; returns its width.
+fn paint_sheet_keys(painter: &egui::Painter, p: &Palette, left_center: Pos2, keys: &[SheetKey], paint: bool) -> f32 {
+    let (fill, border) = keycap_colors(p);
+    let mut x = left_center.x;
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            x += 4.0;
+        }
+        match k {
+            SheetKey::Cap(t) => {
+                let g = painter.layout_no_wrap(t.clone(), theme::semibold(text::SMALL), p.text);
+                let w = (g.size().x + 12.0).max(20.0);
+                if paint {
+                    let rect = Rect::from_min_size(egui::pos2(x, left_center.y - 10.0), Vec2::new(w, 20.0));
+                    painter.rect(rect, CornerRadius::same(radius::SMALL), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+                    painter.galley(rect.center() - g.size() / 2.0, g, p.text);
+                }
+                x += w;
+            }
+            SheetKey::Plus | SheetKey::Sep(_) => {
+                let t = if let SheetKey::Sep(s) = k { s.as_str() } else { "+" };
+                let g = painter.layout_no_wrap(t.to_string(), FontId::proportional(text::SMALL), p.faint);
+                let w = g.size().x;
+                if paint {
+                    painter.galley(egui::pos2(x, left_center.y - g.size().y / 2.0), g, p.faint);
+                }
+                x += w;
+            }
+        }
+    }
+    x - left_center.x
+}
+
+/// A shortcuts sheet (Compare's and the slideshow's ? help) centred on
+/// `area`: a title and rows of keys (as keycaps) and what they do, on an
+/// opaque raised card with the window shadow over a scrim, on the foreground
+/// layer. Two columns when one would not fit the height.
+pub fn shortcut_sheet(ctx: &egui::Context, p: &Palette, area: Rect, title: &str, rows: &[(String, String)]) {
+    const PAD: f32 = 22.0;
+    const TOP: f32 = 58.0;
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("lumen-shortcut-sheet"))).with_clip_rect(area);
+    let keys: Vec<Vec<SheetKey>> = rows.iter().map(|(k, _)| sheet_keys(k)).collect();
+    let key_w = keys.iter().map(|k| paint_sheet_keys(&painter, p, Pos2::ZERO, k, false)).fold(0.0, f32::max).clamp(80.0, 280.0);
+    let font = text::body();
+    let text_w = rows.iter().map(|(_, v)| painter.layout_no_wrap(v.clone(), font.clone(), p.text).size().x).fold(0.0, f32::max);
+    let col_w = PAD + key_w + 20.0 + text_w + PAD;
+    let one_col_h = TOP + rows.len() as f32 * 28.0 + 14.0;
+    let cols = if one_col_h > area.height() - 24.0 && 2.0 * col_w <= area.width() - 24.0 { 2 } else { 1 };
+    let per_col = rows.len().div_ceil(cols).max(1);
+    // Rows close up (down to 22 pt, keycaps are 20) before the sheet is cut.
+    let row_h = ((area.height() - 24.0 - TOP - 14.0) / per_col as f32).clamp(22.0, 28.0);
+    let size = Vec2::new(col_w * cols as f32, TOP + per_col as f32 * row_h + 14.0).min(area.size() - Vec2::splat(16.0));
+    let r = Rect::from_center_size(area.center(), size);
+    let cr = CornerRadius::same(radius::WINDOW);
+    painter.rect_filled(area, CornerRadius::ZERO, theme::scrim(p));
+    painter.add(theme::window_shadow(p).as_shape(r, cr));
+    painter.rect(r, cr, p.raised, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    let painter = painter.with_clip_rect(r.intersect(area));
+    painter.text(r.min + Vec2::new(PAD, 30.0), Align2::LEFT_CENTER, title, text::title(), p.text);
+    for (i, ((_, v), k)) in rows.iter().zip(&keys).enumerate() {
+        let x = r.min.x + (i / per_col) as f32 * col_w;
+        let y = r.min.y + TOP + (i % per_col) as f32 * row_h + row_h / 2.0;
+        paint_sheet_keys(&painter, p, Pos2::new(x + PAD, y), k, true);
+        painter.text(Pos2::new(x + PAD + key_w + 20.0, y), Align2::LEFT_CENTER, v, font.clone(), p.text);
+    }
+}
+
 // ====================================================================== windows
 
 /// Builder for a tool / settings window with Lumen's chrome: a 40 pt title row
@@ -1794,6 +1902,22 @@ pub fn navigator(ui: &mut Ui, id: Id, rect: Rect, tex: egui::TextureId, shown: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheet_keys_splitting() {
+        use SheetKey::*;
+        let cap = |s: &str| Cap(s.to_string());
+        let sep = |s: &str| Sep(s.to_string());
+        assert_eq!(sheet_keys("Ctrl+Z  /  Ctrl+Y"), vec![cap("Ctrl"), Plus, cap("Z"), sep("/"), cap("Ctrl"), Plus, cap("Y")]);
+        assert_eq!(sheet_keys("0 - 5"), vec![cap("0"), sep("-"), cap("5")]);
+        assert_eq!(sheet_keys("+ / -"), vec![cap("+"), sep("/"), cap("-")]);
+        assert_eq!(sheet_keys("/ / Ctrl++"), vec![cap("/"), sep("/"), cap("Ctrl"), Plus, cap("+")]);
+        assert_eq!(sheet_keys("Double-click  or  F"), vec![cap("Double-click"), sep("or"), cap("F")]);
+        assert_eq!(sheet_keys("Left Right"), vec![cap("Left"), cap("Right")]);
+        assert_eq!(sheet_keys("Wheel\u{a0}down"), vec![cap("Wheel\u{a0}down")]);
+        assert_eq!(sheet_keys("Ctrl+"), vec![cap("Ctrl+")]);
+        assert!(sheet_keys("").is_empty());
+    }
 
     #[test]
     fn shortcut_splitting() {

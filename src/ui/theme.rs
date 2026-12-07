@@ -7,6 +7,7 @@
 //! - [`text`]: the type scale (six sizes) as `FontId`s.
 //! - [`space`], [`radius`] and [`size`]: spacing, corner radii and control heights.
 //! - [`popover_shadow`], [`window_shadow`] and [`scrim`]: elevation.
+//! - [`osd`]: on-image overlays (captions, chips, readouts).
 //!
 //! [`apply`] turns them into egui's style, so plain egui widgets already match;
 //! the helpers in `widgets.rs` cover what egui cannot be told through its style.
@@ -267,6 +268,54 @@ pub mod size {
     pub const VALUE_W: f32 = 64.0;
     /// Width of the label column in tool and form rows.
     pub const LABEL_W: f32 = 96.0;
+}
+
+/// On-image overlays: captions, pane badges, pixel readouts and the
+/// slideshow's chips and bar. They sit on pictures, not on the UI, so they
+/// are dark in both themes.
+// The whole set is defined even where the app uses only part of it.
+#[allow(dead_code)]
+pub mod osd {
+    use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+
+    /// Fill of chips, captions and badges.
+    pub const BG: Color32 = Color32::from_black_alpha(170);
+    /// Fill of larger panels with text to read (plots, readouts, the slideshow bar).
+    pub const BG_STRONG: Color32 = Color32::from_rgba_unmultiplied_const(18, 19, 22, 235);
+    /// Hairline border of panels and faint grid lines.
+    pub const STROKE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
+    /// Text on an overlay.
+    pub const TEXT: Color32 = Color32::from_gray(235);
+    /// Secondary text on an overlay.
+    pub const MUTED: Color32 = Color32::from_gray(170);
+    /// Chip height; chips are pills.
+    pub const CHIP_H: f32 = 22.0;
+    /// Corner radius of a chip (a pill).
+    pub const CHIP_RADIUS: u8 = (CHIP_H / 2.0) as u8;
+    /// Corner radius of panels.
+    pub const RADIUS: u8 = super::radius::WINDOW;
+    /// Corner radius of small boxes (pixel readouts, histogram backing).
+    pub const RADIUS_SMALL: u8 = super::radius::CARD;
+
+    /// A pill of `h` points high (round ends).
+    pub fn pill(h: f32) -> CornerRadius {
+        CornerRadius::same((h / 2.0).round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// A panel: strong fill, hairline border, panel radius.
+    pub fn panel(painter: &Painter, r: Rect) {
+        painter.rect(r, CornerRadius::same(RADIUS), BG_STRONG, Stroke::new(1.0, STROKE), StrokeKind::Inside);
+    }
+
+    /// A text chip anchored at `pos`; returns its rect.
+    pub fn chip(painter: &Painter, pos: Pos2, anchor: Align2, text: impl Into<String>, font: FontId) -> Rect {
+        let g = painter.layout_no_wrap(text.into(), font, TEXT);
+        let h = CHIP_H.max(g.size().y + 6.0);
+        let r = anchor.anchor_size(pos, Vec2::new(g.size().x + 24.0, h));
+        painter.rect_filled(r, pill(h), BG);
+        painter.galley(r.center() - g.size() / 2.0, g, TEXT);
+        r
+    }
 }
 
 /// Shadow of popovers, menus, toasts and floating bars.

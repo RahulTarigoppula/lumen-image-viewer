@@ -173,6 +173,29 @@ fn main_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     }
 }
 
+/// A color as a Win32 COLORREF (0x00BBGGRR).
+fn colorref(c: egui::Color32) -> u32 {
+    c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16
+}
+
+/// Makes the system title bar follow Lumen's theme, not the Windows one:
+/// dark or light caption buttons, and on Windows 11 the caption, its text and
+/// the window border in the palette's colors (Windows 10 ignores the colors).
+fn style_title_bar(hwnd: Option<isize>, p: &Palette) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let Some(hwnd) = hwnd else { return };
+    let set = |attr: DWMWINDOWATTRIBUTE, v: u32| {
+        // SAFETY: the main window's handle and a 4-byte value (a BOOL or a
+        // COLORREF), as these attributes take. Failures (an older Windows) are ignored.
+        let _ = unsafe { DwmSetWindowAttribute(HWND(hwnd as _), attr, (&v as *const u32).cast(), 4) };
+    };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, p.dark as u32);
+    set(DWMWA_CAPTION_COLOR, colorref(p.panel));
+    set(DWMWA_TEXT_COLOR, colorref(p.text));
+    set(DWMWA_BORDER_COLOR, colorref(p.border));
+}
+
 /// The notice after rating, flagging or labelling `n` files: "Rated 3 stars",
 /// "Rated 3 stars · 50 files", "Flagged 4 files", "Label red · 2 files".
 fn tag_notice(cmd: Command, flag_on: bool, n: usize) -> String {
@@ -524,6 +547,7 @@ impl App {
             os_target: None,
         };
         crate::devhook::mark("app_struct");
+        style_title_bar(app.hwnd, &app.core.pal);
         crate::ui::keymap::install(&app.core.settings);
         // Ctrl+Q is the Analysis panel, not egui's "quit" (its default quit
         // shortcut also matches Ctrl+Shift+Q, which is Run AI analysis).
@@ -2708,6 +2732,7 @@ impl App {
         self.effective_dark = dark;
         self.core.pal = Palette::new(dark, self.core.settings.accent);
         theme::apply(&self.core.ctx, &self.core.pal, self.core.settings.ui_scale);
+        style_title_bar(self.hwnd, &self.core.pal);
     }
 
     // ------------------------------------------------------------ shortcuts
@@ -5037,6 +5062,12 @@ fn wallpaper_job(path: PathBuf, as_is: bool, img: Option<Arc<image::RgbaImage>>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colorref_is_bgr() {
+        assert_eq!(colorref(egui::Color32::from_rgb(0x12, 0x34, 0x56)), 0x0056_3412);
+        assert_eq!(colorref(egui::Color32::WHITE), 0x00FF_FFFF);
+    }
 
     #[test]
     fn edited_copy_names() {

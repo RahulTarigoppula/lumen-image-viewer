@@ -21,6 +21,7 @@
 //! transformed and clipped `GpuImage::paint` calls.
 
 use super::icons as I;
+use super::theme::osd;
 use super::widgets;
 use crate::app::Core;
 use crate::loader::LoadState;
@@ -1381,12 +1382,12 @@ impl Slideshow {
             egui::Spinner::new().size(18.0).color(Color32::from_gray(180)).paint_at(ui, r);
         }
         if self.scan.is_some() {
-            let g = ui.painter().layout_no_wrap("Finding images in subfolders...".into(), FontId::proportional(13.0), Color32::from_white_alpha(230));
-            let r = Rect::from_min_size(view.left_top() + Vec2::new(18.0, 18.0), g.size() + Vec2::new(44.0, 14.0));
-            ui.painter().rect_filled(r, CornerRadius::same(9), Color32::from_black_alpha(150));
+            let g = ui.painter().layout_no_wrap("Finding images in subfolders...".into(), FontId::proportional(13.0), osd::TEXT);
+            let r = Rect::from_min_size(view.left_top() + Vec2::new(18.0, 18.0), Vec2::new(g.size().x + 44.0, osd::CHIP_H.max(g.size().y + 6.0)));
+            ui.painter().rect_filled(r, osd::pill(r.height()), osd::BG);
             // The spinner keeps frames coming, so the result is picked up as soon as it lands.
-            egui::Spinner::new().size(14.0).color(Color32::from_gray(200)).paint_at(ui, Rect::from_center_size(r.left_center() + Vec2::new(17.0, 0.0), Vec2::splat(14.0)));
-            ui.painter().galley(r.min + Vec2::new(32.0, 7.0), g, Color32::WHITE);
+            egui::Spinner::new().size(14.0).color(osd::MUTED).paint_at(ui, Rect::from_center_size(r.left_center() + Vec2::new(17.0, 0.0), Vec2::splat(14.0)));
+            ui.painter().galley(Pos2::new(r.min.x + 32.0, r.center().y - g.size().y / 2.0), g, osd::TEXT);
         }
 
         // ---- Overlays
@@ -1400,10 +1401,7 @@ impl Slideshow {
         }
         if self.ended {
             let text = "End of slideshow  ·  Space to restart  ·  Esc to exit";
-            let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(14.0), Color32::from_white_alpha(235));
-            let r = Rect::from_center_size(view.center_top() + Vec2::new(0.0, 40.0), g.size() + Vec2::new(28.0, 14.0));
-            ui.painter().rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(170));
-            ui.painter().galley(r.min + Vec2::new(14.0, 7.0), g, Color32::WHITE);
+            osd::chip(ui.painter(), view.center_top() + Vec2::new(0.0, 28.0), Align2::CENTER_TOP, text, FontId::proportional(14.0));
         }
         if show_bar {
             self.control_bar(ui, core, bar_rect, interval);
@@ -1418,7 +1416,7 @@ impl Slideshow {
             } else {
                 flashing = true;
                 let r = Rect::from_center_size(view.center(), Vec2::splat(84.0));
-                ui.painter().rect_filled(r, CornerRadius::same(42), Color32::from_black_alpha((150.0 * a) as u8));
+                ui.painter().rect_filled(r, osd::pill(r.height()), osd::BG.gamma_multiply(a));
                 if icon == I::TIMER {
                     let text = fmt_secs(core.settings.slideshow.interval_secs);
                     ui.painter().text(r.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, icon, FontId::proportional(24.0), Color32::from_white_alpha((255.0 * a) as u8));
@@ -1429,7 +1427,7 @@ impl Slideshow {
             }
         }
         if self.help {
-            self.help_overlay(ui, view);
+            self.help_overlay(ui, &p, view);
         }
 
         // ---- Repaint scheduling: smooth while moving, near-idle otherwise.
@@ -1462,10 +1460,13 @@ impl Slideshow {
             parts.push(d.clone());
         }
         let text = parts.join("   ·   ");
-        let g = ui.painter().layout(text, FontId::proportional(13.0), Color32::from_white_alpha(235), view.width() - 60.0);
-        let r = Rect::from_min_size(Pos2::new(view.min.x + 18.0, bottom - g.size().y - 12.0), g.size() + Vec2::new(24.0, 12.0));
-        ui.painter().rect_filled(r, CornerRadius::same(9), Color32::from_black_alpha(140));
-        ui.painter().galley(r.min + Vec2::new(12.0, 6.0), g, Color32::WHITE);
+        let g = ui.painter().layout(text, FontId::proportional(13.0), osd::TEXT, view.width() - 60.0);
+        let size = Vec2::new(g.size().x + 24.0, osd::CHIP_H.max(g.size().y + 6.0));
+        let r = Rect::from_min_size(Pos2::new(view.min.x + 18.0, bottom - size.y - 6.0), size);
+        // A pill while it is one line; a wrapped caption gets panel corners.
+        let cr = if g.rows.len() > 1 { CornerRadius::same(osd::RADIUS_SMALL) } else { osd::pill(r.height()) };
+        ui.painter().rect_filled(r, cr, osd::BG);
+        ui.painter().galley(Pos2::new(r.min.x + 12.0, r.center().y - g.size().y / 2.0), g, osd::TEXT);
     }
 
     fn control_bar(&mut self, ui: &mut Ui, core: &mut Core, rect: Rect, interval: f32) {
@@ -1473,9 +1474,7 @@ impl Slideshow {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(10.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         // Swallow clicks on the bar background so they don't toggle pause.
         let _ = child.interact(rect, child.scope_id().with("bar-blocker"), Sense::click());
-        let bg = Color32::from_rgba_unmultiplied(18, 19, 22, 225);
-        ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
-        ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, Color32::from_white_alpha(22)), egui::StrokeKind::Inside);
+        osd::panel(ui.painter(), rect);
         // Progress of the current slide (a video's: how far it played).
         let frac = match &self.current {
             Some(c) => match c.video() {
@@ -1485,7 +1484,7 @@ impl Slideshow {
             None => 0.0,
         };
         let track = Rect::from_min_size(rect.min + Vec2::new(14.0, 5.0), Vec2::new(rect.width() - 28.0, 3.0));
-        ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(28));
+        ui.painter().rect_filled(track, CornerRadius::same(2), osd::STROKE);
         let mut fill = track;
         fill.max.x = track.min.x + track.width() * frac;
         ui.painter().rect_filled(fill, CornerRadius::same(2), if self.paused { p.muted } else { p.accent });
@@ -1589,37 +1588,30 @@ impl Slideshow {
         }
     }
 
-    fn help_overlay(&self, ui: &Ui, view: Rect) {
-        let rows: [(&str, &str); 14] = [
-            ("Space / P / click", "Pause or resume"),
-            ("→  PgDn  wheel ↓", "Next image"),
-            ("←  PgUp  wheel ↑", "Previous image"),
-            ("Right-click", "Previous image"),
-            ("Home / End", "First / last image"),
-            ("+ / -", "Longer / shorter interval"),
-            ("C", "Show / hide caption"),
-            ("K", "Ken Burns pan & zoom"),
-            ("S", "Shuffle"),
-            ("L", "Loop"),
-            ("M", "Sound of videos on / off"),
-            ("H  ?", "This help"),
-            ("F11", "Toggle full screen"),
-            ("Esc", "Exit slideshow"),
-        ];
-        let w = 380.0;
-        let h = 56.0 + rows.len() as f32 * 24.0;
-        let r = Rect::from_center_size(view.center(), Vec2::new(w, h));
-        let painter = ui.painter();
-        painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgba_unmultiplied(18, 19, 22, 238));
-        painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
-        painter.text(r.min + Vec2::new(22.0, 22.0), Align2::LEFT_CENTER, "Slideshow shortcuts", super::theme::semibold(15.0), Color32::WHITE);
-        for (i, (k, v)) in rows.iter().enumerate() {
-            let y = r.min.y + 52.0 + i as f32 * 24.0;
-            painter.text(Pos2::new(r.min.x + 22.0, y), Align2::LEFT_CENTER, *k, FontId::proportional(13.0), Color32::from_gray(150));
-            painter.text(Pos2::new(r.min.x + 170.0, y), Align2::LEFT_CENTER, *v, FontId::proportional(13.0), Color32::from_gray(235));
-        }
+    fn help_overlay(&self, ui: &Ui, p: &super::theme::Palette, view: Rect) {
+        let rows: Vec<(String, String)> = HELP_ROWS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        widgets::shortcut_sheet(ui.ctx(), p, view, "Slideshow shortcuts", &rows);
     }
 }
+
+/// The slideshow's shortcuts (keys, what they do). Keys are split into
+/// keycaps at spaces; a no-break space keeps two words on one cap.
+const HELP_ROWS: [(&str, &str); 14] = [
+    ("Space / P / Click", "Pause or resume"),
+    ("Right / PgDn / Wheel\u{a0}down", "Next image"),
+    ("Left / PgUp / Wheel\u{a0}up", "Previous image"),
+    ("Right-click", "Previous image"),
+    ("Home / End", "First / last image"),
+    ("+ / -", "Longer / shorter interval"),
+    ("C", "Show / hide caption"),
+    ("K", "Ken Burns pan & zoom"),
+    ("S", "Shuffle"),
+    ("L", "Loop"),
+    ("M", "Sound of videos on / off"),
+    ("H / ?", "This help"),
+    ("F11", "Toggle full screen"),
+    ("Esc", "Exit slideshow"),
+];
 
 // ---------------------------------------------------------------- tests
 

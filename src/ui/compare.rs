@@ -13,7 +13,7 @@
 use super::commands::Command;
 use super::icons as I;
 use super::keymap::{self, KeyMode};
-use super::theme::{self, size, text};
+use super::theme::{self, osd, size, text};
 use super::widgets;
 use crate::app::Core;
 use super::review_ui::{self, PaneGeo, ReviewUi};
@@ -1802,7 +1802,7 @@ impl Compare {
             self.side_by_side(ui, core, &rects, ppp);
         }
         if self.help {
-            self.help_overlay(ui, area);
+            self.help_overlay(ui, &core.pal, area);
         }
         self.delete_dialog(ui.ctx(), core);
         let panes = &self.panes;
@@ -2066,22 +2066,22 @@ impl Compare {
     fn pill(ui: &Ui, pos: Pos2, anchor: Align2, text: &str, badge: Option<(&str, Color32)>, max_w: f32) -> Rect {
         let font = Self::pill_font();
         let badge_w = if badge.is_some() { 22.0 } else { 0.0 };
-        let layout = |t: String| ui.painter().layout_no_wrap(t, font.clone(), Color32::from_white_alpha(235));
+        let layout = |t: String| ui.painter().layout_no_wrap(t, font.clone(), osd::TEXT);
         let room = (max_w - 20.0 - badge_w).max(0.0);
         let parts: Vec<&str> = text.split(CAPTION_SEP).collect();
         let fitting = (1..=parts.len()).rev().map(|n| layout(parts[..n].join(CAPTION_SEP))).find(|g| g.size().x <= room);
         let g = fitting.unwrap_or_else(|| layout(middle_ellipsis(ui, parts[0], &font, room)));
-        let size = Vec2::new(g.size().x + 20.0 + badge_w, 24.0);
+        let size = Vec2::new(g.size().x + 20.0 + badge_w, osd::CHIP_H);
         let r = anchor.anchor_size(pos, size);
-        ui.painter().rect_filled(r, CornerRadius::same(12), Color32::from_black_alpha(150));
+        ui.painter().rect_filled(r, CornerRadius::same(osd::CHIP_RADIUS), osd::BG);
         let mut x = r.min.x + 10.0;
         if let Some((b, col)) = badge {
-            let br = Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(18.0));
-            ui.painter().rect_filled(br, CornerRadius::same(9), col);
+            let br = Rect::from_center_size(Pos2::new(r.min.x + 13.0, r.center().y), Vec2::splat(16.0));
+            ui.painter().rect_filled(br, osd::pill(16.0), col);
             ui.painter().text(br.center(), Align2::CENTER_CENTER, b, super::theme::semibold(11.0), theme::text_on(col));
             x += badge_w - 2.0;
         }
-        ui.painter().galley(Pos2::new(x, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        ui.painter().galley(Pos2::new(x, r.center().y - g.size().y / 2.0), g, osd::TEXT);
         r
     }
 
@@ -2264,8 +2264,8 @@ impl Compare {
             if self.panes.len() > 2 {
                 let br = Rect::from_min_size(Pos2::new(rect.max.x - 34.0, rect.min.y + 8.0), Vec2::splat(26.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-                child.painter().rect_filled(br, CornerRadius::same(13), Color32::from_black_alpha(140));
-                child.visuals_mut().override_text_color = Some(Color32::WHITE);
+                child.painter().rect_filled(br, osd::pill(br.height()), osd::BG);
+                child.visuals_mut().override_text_color = Some(osd::TEXT);
                 if widgets::icon_button_sized(&mut child, I::X, "Remove from comparison", false, 26.0, 14.0).clicked() {
                     remove = Some(i);
                 }
@@ -2392,13 +2392,13 @@ impl Compare {
                 if c[3] < 255 { format!("   alpha {}", c[3]) } else { String::new() }
             );
             let font = FontId::monospace(11.5);
-            let gal = painter.layout_no_wrap(text, font, Color32::WHITE);
+            let gal = painter.layout_no_wrap(text, font, osd::TEXT);
             let r = Rect::from_min_size(Pos2::new(g.clip.min.x + 10.0, g.clip.max.y - 34.0 - gal.size().y), gal.size() + Vec2::new(36.0, 8.0));
-            painter.rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(190));
+            painter.rect(r, CornerRadius::same(osd::RADIUS_SMALL), osd::BG_STRONG, Stroke::new(1.0, osd::STROKE), egui::StrokeKind::Inside);
             let sw = Rect::from_min_size(r.min + Vec2::new(6.0, 4.0), Vec2::splat(gal.size().y));
             painter.rect_filled(sw, CornerRadius::same(2), Color32::from_rgb(c[0], c[1], c[2]));
             painter.rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.0, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
-            painter.galley(r.min + Vec2::new(12.0 + gal.size().y, 4.0), gal, Color32::WHITE);
+            painter.galley(r.min + Vec2::new(12.0 + gal.size().y, 4.0), gal, osd::TEXT);
         }
     }
 
@@ -2430,11 +2430,9 @@ impl Compare {
     fn paint_profile(&self, ui: &Ui, core: &Core, geos: &[Option<PaneGeo>]) {
         let area = self.last_area;
         let Some(line) = self.profile else {
-            let r = Rect::from_center_size(Pos2::new(area.center().x, area.max.y - 90.0), Vec2::new(420.0, 30.0));
-            ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(170));
             let leave = key_text(Command::LineProfile);
             let t = if leave.is_empty() { "Line profile: drag across an edge".to_string() } else { format!("Line profile: drag across an edge ({leave} to leave)") };
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, t, FontId::proportional(12.5), Color32::WHITE);
+            osd::chip(ui.painter(), Pos2::new(area.center().x, area.max.y - 90.0), Align2::CENTER_CENTER, t, FontId::proportional(12.5));
             return;
         };
         for (i, g) in geos.iter().enumerate() {
@@ -2454,12 +2452,12 @@ impl Compare {
         // (painted after the pane dividers, which then never cross it).
         let plot = Rect::from_center_size(Pos2::new(area.center().x, area.max.y - 159.0), Vec2::new((area.width() - 32.0).min(760.0), 186.0));
         let painter = ui.painter();
-        painter.rect_filled(plot, CornerRadius::same(10), Color32::from_black_alpha(225));
+        osd::panel(painter, plot);
         let inner = Rect::from_min_max(plot.min + Vec2::new(14.0, 30.0), plot.max - Vec2::new(14.0, 26.0));
-        painter.text(plot.min + Vec2::new(14.0, 8.0), Align2::LEFT_TOP, "Brightness along the line", super::theme::semibold(12.0), Color32::WHITE);
+        painter.text(plot.min + Vec2::new(14.0, 8.0), Align2::LEFT_TOP, "Brightness along the line", super::theme::semibold(12.0), osd::TEXT);
         for frac in [0.0f32, 0.5, 1.0] {
             let y = inner.max.y - frac * inner.height();
-            painter.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)], Stroke::new(1.0, Color32::from_white_alpha(28)));
+            painter.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)], Stroke::new(1.0, osd::STROKE));
         }
         let mut legend = Vec::new();
         for (i, samples, len) in &data {
@@ -2482,7 +2480,7 @@ impl Compare {
         }
         let leave = key_text(Command::LineProfile);
         let note = format!("Edge: distance from 10% to 90% of the brightness step across the line (smaller is sharper).{}", if leave.is_empty() { String::new() } else { format!(" {leave} to leave.") });
-        painter.text(Pos2::new(plot.min.x + 14.0, plot.max.y - 8.0), Align2::LEFT_BOTTOM, note, FontId::proportional(10.5), Color32::from_white_alpha(200));
+        painter.text(Pos2::new(plot.min.x + 14.0, plot.max.y - 8.0), Align2::LEFT_BOTTOM, note, FontId::proportional(10.5), osd::MUTED);
     }
 
     /// The pane's "Keep" button shows on the pane under the pointer only
@@ -2528,8 +2526,8 @@ impl Compare {
                 _ => "Reading EXIF...".to_string(),
             };
             let strip = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - 26.0), rect.max);
-            painter.rect_filled(strip, CornerRadius::ZERO, Color32::from_black_alpha(175));
-            painter.text(Pos2::new(strip.min.x + 10.0, strip.center().y), Align2::LEFT_CENTER, format!("{}  {text}", I::CAMERA), FontId::proportional(12.0), Color32::from_white_alpha(235));
+            painter.rect_filled(strip, CornerRadius::ZERO, osd::BG);
+            painter.text(Pos2::new(strip.min.x + 10.0, strip.center().y), Align2::LEFT_CENTER, format!("{}  {text}", I::CAMERA), FontId::proportional(12.0), osd::TEXT);
             bottom = strip.min.y - 8.0;
         }
         // Status pill.
@@ -2551,8 +2549,8 @@ impl Compare {
             let font = super::theme::semibold(12.5);
             let galleys: Vec<_> = parts.into_iter().map(|(t, c)| painter.layout_no_wrap(t, font.clone(), c)).collect();
             let w: f32 = galleys.iter().map(|g| g.size().x).sum::<f32>() + 14.0 * (galleys.len() as f32 - 1.0) + 22.0;
-            let r = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, bottom - 26.0), Vec2::new(w, 26.0));
-            painter.rect_filled(r, CornerRadius::same(13), Color32::from_black_alpha(170));
+            let r = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, bottom - osd::CHIP_H), Vec2::new(w, osd::CHIP_H));
+            painter.rect_filled(r, osd::pill(r.height()), osd::BG);
             let mut x = r.min.x + 11.0;
             for g in galleys {
                 let gw = g.size().x;
@@ -2600,7 +2598,7 @@ impl Compare {
             Some(h) => {
                 let chips = Rect::from_min_max(Pos2::new(r.min.x - 4.0, r.min.y - 30.0), Pos2::new(r.max.x + 4.0, r.min.y - 4.0));
                 let bg = Rect::from_min_max(chips.min, r.max + Vec2::splat(4.0));
-                ui.painter().rect_filled(bg, CornerRadius::same(8), Color32::from_black_alpha(150));
+                ui.painter().rect_filled(bg, CornerRadius::same(osd::RADIUS_SMALL), osd::BG);
                 h.paint_mode(ui.painter(), r, true, mode);
                 let tips = ["Luminance: the brightness of each pixel", "RGB: the red, green and blue channels", "Both: brightness behind the three channels"];
                 let w = (chips.width() - 8.0) / 3.0;
@@ -2610,7 +2608,7 @@ impl Compare {
                     let on = m == mode;
                     let fill = if on { core.pal.accent } else if resp.hovered() { Color32::from_white_alpha(30) } else { Color32::TRANSPARENT };
                     ui.painter().rect_filled(cr, CornerRadius::same(5), fill);
-                    let fg = if on { theme::text_on(core.pal.accent) } else { Color32::from_white_alpha(220) };
+                    let fg = if on { theme::text_on(core.pal.accent) } else { osd::TEXT };
                     ui.painter().text(cr.center(), Align2::CENTER_CENTER, m.label(), FontId::proportional(11.5), fg);
                     if resp.on_hover_text(format!("Histogram: {}", tips[k])).clicked() {
                         self.rv.set_hist_mode(m);
@@ -2661,8 +2659,8 @@ impl Compare {
                 let col = if hresp.hovered() || hresp.dragged() { p.accent } else { Color32::from_white_alpha(220) };
                 ui.painter().line_segment([Pos2::new(x, area.min.y), Pos2::new(x, area.max.y)], Stroke::new(2.0, col));
                 let knob = Rect::from_center_size(Pos2::new(x, area.center().y), Vec2::new(26.0, 40.0));
-                ui.painter().rect_filled(knob, CornerRadius::same(13), Color32::from_black_alpha(170));
-                ui.painter().rect_stroke(knob, CornerRadius::same(13), Stroke::new(1.5, col), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(knob, osd::pill(knob.width()), osd::BG);
+                ui.painter().rect_stroke(knob, osd::pill(knob.width()), Stroke::new(1.5, col), egui::StrokeKind::Inside);
                 ui.painter().text(knob.center(), Align2::CENTER_CENTER, I::ARROWS_HORIZONTAL, FontId::proportional(15.0), Color32::WHITE);
                 let ta = self.caption_text(0, za);
                 let tb = self.caption_text(1, zb);
@@ -3197,28 +3195,9 @@ impl Compare {
         }
     }
 
-    fn help_overlay(&self, ui: &Ui, area: Rect) {
+    fn help_overlay(&self, ui: &Ui, p: &theme::Palette, area: Rect) {
         let rows = help_rows(&keymap::active(), self.link.as_ref().map(|l| l.blind));
-        let font = FontId::proportional(13.0);
-        let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
-        let key_w = rows.iter().map(|(k, _)| width(k)).fold(0.0, f32::max).clamp(90.0, 220.0);
-        let text_w = rows.iter().map(|(_, v)| width(v)).fold(0.0, f32::max);
-        let col_w = 22.0 + key_w + 18.0 + text_w + 22.0;
-        // Two columns when one would not fit the height (and two fit the width).
-        let one_col_h = 60.0 + rows.len() as f32 * 24.0;
-        let cols = if one_col_h > area.height() - 16.0 && 2.0 * col_w <= area.width() - 16.0 { 2 } else { 1 };
-        let per_col = rows.len().div_ceil(cols);
-        let r = Rect::from_center_size(area.center(), Vec2::new(col_w * cols as f32, 60.0 + per_col as f32 * 24.0).min(area.size() - Vec2::splat(8.0)));
-        let painter = ui.painter().with_clip_rect(r);
-        painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgba_unmultiplied(18, 19, 22, 240));
-        painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
-        painter.text(r.min + Vec2::new(22.0, 24.0), Align2::LEFT_CENTER, "Compare shortcuts", super::theme::semibold(15.0), Color32::WHITE);
-        for (i, (k, v)) in rows.iter().enumerate() {
-            let x = r.min.x + (i / per_col) as f32 * col_w;
-            let y = r.min.y + 56.0 + (i % per_col) as f32 * 24.0;
-            painter.text(Pos2::new(x + 22.0, y), Align2::LEFT_CENTER, k, font.clone(), Color32::from_gray(150));
-            painter.text(Pos2::new(x + 22.0 + key_w + 18.0, y), Align2::LEFT_CENTER, v, font.clone(), Color32::from_gray(235));
-        }
+        widgets::shortcut_sheet(ui.ctx(), p, area, "Compare shortcuts", &rows);
     }
 }
 

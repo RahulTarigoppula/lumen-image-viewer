@@ -38,6 +38,11 @@ state
 wait 2200
 shot slideshow_next.png
 state
+key H
+wait 600
+shot slideshow_help.png
+key H
+wait 300
 key Escape
 wait 1500
 shot back_in_viewer.png

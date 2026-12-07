@@ -92,6 +92,8 @@ features = [
     "Win32_System_Com",
     "Win32_Graphics_Imaging",
     "Win32_Graphics_Gdi",
+    # The title bar in Lumen's theme (DwmSetWindowAttribute).
+    "Win32_Graphics_Dwm",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
