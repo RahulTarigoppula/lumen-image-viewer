@@ -648,10 +648,12 @@ impl MetaStore {
             st.out = std::fs::OpenOptions::new().create(true).append(true).open(file).ok().map(std::io::BufWriter::new);
         }
         let rec = StoredMeta { p: path.to_path_buf(), s: stamp.0, m: stamp.1, d: meta.dims, t: meta.taken };
-        if let (Some(out), Ok(line)) = (st.out.as_mut(), serde_json::to_string(&rec)) {
-            if writeln!(out, "{line}").is_err() {
-                st.out = None;
-            }
+        let written = match (st.out.as_mut(), serde_json::to_string(&rec)) {
+            (Some(out), Ok(line)) => writeln!(out, "{line}").is_ok(),
+            _ => true,
+        };
+        if !written {
+            st.out = None;
         }
         st.lines += 1;
     }

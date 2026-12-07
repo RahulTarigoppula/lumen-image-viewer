@@ -17,6 +17,8 @@ Layout (like a camera test project):
     HDR/pixel_hdrplus.jpg                          ISO 21496-1 gain map, Google HDR+ maker note and XMP
     Brand/acme_logo.png                            a wide logo with transparency (report branding)
     LongNames/                                     files and a folder with names too long for a caption
+    Raw/camera_01.nef ...                          TIFF RAW files holding only embedded JPEGs
+    Many/tile_0000.jpg ... tile_1199.jpg           a big folder (listed in batches)
     Video/clip_DeviceX.mp4, clip_DeviceY.mp4       only when an ffmpeg binary is found
 
 Needs Pillow and numpy. Videos use `ffmpeg` from PATH, or the binary shipped
@@ -528,6 +530,39 @@ def make_long_names(out):
         shutil.copyfile(src, os.path.join(d, name))
 
 
+def fake_raw(full_jpeg, thumb_jpeg):
+    """A TIFF laid out like a camera RAW file: IFD0 points at a small JPEG
+    thumbnail (0x201/0x202), a SubIFD holds the full-size JPEG preview as its
+    only strip (compression 6). No raw data: only the embedded JPEGs show it."""
+    thumb_at = 8
+    full_at = thumb_at + len(thumb_jpeg) + (len(thumb_jpeg) & 1)
+    sub_at = full_at + len(full_jpeg) + (len(full_jpeg) & 1)
+    sub = tiff_ifd([(0x0103, "S", [6]), (0x0111, "L", [full_at]), (0x0117, "L", [len(full_jpeg)])], sub_at)
+    ifd0_at = sub_at + len(sub)
+    ifd0 = tiff_ifd([(0x0201, "L", [thumb_at]), (0x0202, "L", [len(thumb_jpeg)]), (0x014A, "L", [sub_at]), (0x0112, "S", [1])], ifd0_at)
+    pad = lambda b: b + (b"\0" if len(b) & 1 else b"")
+    return b"II*\0" + struct.pack("<I", ifd0_at) + pad(thumb_jpeg) + pad(full_jpeg) + sub + ifd0
+
+
+def make_raw(out):
+    """Raw/: camera RAW files that are only their embedded JPEGs (thumbnails
+    without a RAW codec), and Many/: 1200 small pictures (a listing in batches)."""
+    d = os.path.join(out, "Raw")
+    os.makedirs(d, exist_ok=True)
+    for i, name in enumerate(("camera_01.nef", "camera_02.cr2", "camera_03.arw")):
+        img = Image.open(os.path.join(out, "RoundA", DEVICES[i % len(DEVICES)][0], f"scene_0{i + 1}.jpg")).convert("RGB")
+        thumb = img.resize((160, 120))
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(fake_raw(jpeg_bytes(img, 90), jpeg_bytes(thumb, 80)))
+    many = os.path.join(out, "Many")
+    os.makedirs(many, exist_ok=True)
+    rng = np.random.default_rng(5)
+    tiles = [jpeg_bytes(Image.fromarray(np.full((48, 64, 3), rng.integers(0, 255, 3), dtype=np.uint8)), 80) for _ in range(8)]
+    for i in range(1200):
+        with open(os.path.join(many, f"tile_{i:04d}.jpg"), "wb") as f:
+            f.write(tiles[i % len(tiles)])
+
+
 def find_ffmpeg():
     exe = shutil.which("ffmpeg")
     if exe:
@@ -581,6 +616,7 @@ def main():
     make_hdr(out)
     make_brand(out)
     make_long_names(out)
+    make_raw(out)
     videos = False if "--no-video" in sys.argv else make_videos(out)
     count = sum(len(f) for _, _, f in os.walk(out))
     print(f"make_media: {count} files in {out} (videos: {'yes' if videos else 'no'})")

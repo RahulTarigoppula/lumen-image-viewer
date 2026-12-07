@@ -1,0 +1,20 @@
+# Camera RAW files shown by their embedded JPEGs (no RAW codec needed for
+# thumbnails), then a folder of 1200 pictures listed in batches, sorted by date taken.
+open {media}\Raw
+wait 3000
+shot raw-grid.png
+open {media}\Raw\camera_01.nef
+wait 3000
+shot raw-viewer.png
+key Escape
+wait 1000
+open {media}\Many
+wait 300
+shot many-early.png
+wait 3000
+shot many-listed.png
+run ToggleDetails
+wait 2000
+shot many-details.png
+run ToggleDetails
+wait 500
