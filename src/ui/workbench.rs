@@ -248,19 +248,38 @@ fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
+/// What [`WorkbenchUi::open`] found in a folder.
+pub enum Opened {
+    /// The folder's project.
+    Project(Box<WorkbenchUi>),
+    /// No project yet: the devices and scenes found, written only once the
+    /// user agrees ([`WorkbenchUi::create`]).
+    Found(Workspace),
+}
+
 impl WorkbenchUi {
-    /// Open the project in `root`, or detect devices and scenes and create it.
-    /// The second value says whether a new project was made. Reads files
-    /// (and EXIF when detecting): run it off the UI thread.
-    pub fn open(root: &Path, ctx: &egui::Context) -> anyhow::Result<(WorkbenchUi, bool)> {
-        let (ws, created) = if root.join(lumen_core::workbench::PROJECT_FILE).is_file() {
-            (Workspace::load(root)?, false)
-        } else {
-            let ws = Workspace::detect(root, &exif_of);
-            anyhow::ensure!(!ws.project.scenes.is_empty(), "no images or videos were found in {}", root.display());
-            ws.save()?;
-            (ws, true)
-        };
+    /// Open the project in `root`, or detect devices and scenes for a new one
+    /// (nothing is written). Reads files (and EXIF when detecting): run it
+    /// off the UI thread.
+    pub fn open(root: &Path, ctx: &egui::Context) -> anyhow::Result<Opened> {
+        if root.join(lumen_core::workbench::PROJECT_FILE).is_file() {
+            return Ok(Opened::Project(Box::new(Self::with(Workspace::load(root)?, ctx))));
+        }
+        let ws = Workspace::detect(root, &exif_of);
+        anyhow::ensure!(!ws.project.scenes.is_empty(), "no images or videos were found in {}", root.display());
+        Ok(Opened::Found(ws))
+    }
+
+    /// Save the project `open` found and open it with Setup showing, to check
+    /// the devices and names. Off the UI thread, as `open`.
+    pub fn create(ws: Workspace, ctx: &egui::Context) -> anyhow::Result<WorkbenchUi> {
+        ws.save()?;
+        let mut ui = Self::with(ws, ctx);
+        ui.setup = true;
+        Ok(ui)
+    }
+
+    fn with(ws: Workspace, ctx: &egui::Context) -> WorkbenchUi {
         let disk_stamp = stamp_of(&ws.file());
         let base = Arc::new(ws.project.clone());
         let meta = stat_shots(shot_paths(&ws));
@@ -298,7 +317,7 @@ impl WorkbenchUi {
             open_report: true,
         };
         ui.load_previous();
-        Ok((ui, created))
+        ui
     }
 
     /// Load the previous round named in the project (if any).
@@ -1438,7 +1457,8 @@ impl WorkbenchUi {
         if !self.setup {
             return;
         }
-        let mut open = true;
+        // Esc closes it too (it opens by itself on a new project).
+        let mut open = !(ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)));
         let mut changed = false;
         let mut redetect = false;
         let (mut pick_prev, mut clear_prev) = (false, false);

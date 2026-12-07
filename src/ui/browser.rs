@@ -36,6 +36,8 @@ struct Listing {
     mtime: Option<SystemTime>,
     /// "Include subfolders" stopped at its limit.
     cut: bool,
+    /// The folder holds a camera comparison project: its devices and scenes.
+    project: Option<(usize, usize)>,
 }
 
 pub enum BrowserEvent {
@@ -59,6 +61,9 @@ pub fn sidebar_range(ctx: &egui::Context) -> std::ops::RangeInclusive<f32> {
 
 pub struct Browser {
     pub folder: PathBuf,
+    /// The folder is a camera comparison project: its devices and scenes
+    /// (the bar above the grid offers the Workbench).
+    project: Option<(usize, usize)>,
     pub entries: Vec<Entry>,
     /// Display order: indices into `entries` after filtering and sorting.
     pub items: Vec<usize>,
@@ -174,6 +179,7 @@ impl Browser {
     pub fn new(folder: PathBuf) -> Self {
         Browser {
             folder,
+            project: None,
             entries: Vec::new(),
             items: Vec::new(),
             selected: HashSet::new(),
@@ -225,6 +231,7 @@ impl Browser {
     /// Start listing `folder` in the background.
     pub fn load(&mut self, folder: PathBuf, ctx: &egui::Context, show_hidden: bool) {
         if folder != self.folder {
+            self.project = None;
             self.selected.clear();
             self.pending_selection = None;
             self.focus = None;
@@ -251,7 +258,8 @@ impl Browser {
             } else {
                 (catalog::list_folder(&folder, show_hidden), false)
             };
-            let _ = tx.send(Listing { folder, res, mtime, cut });
+            let project = lumen_core::workbench::Workspace::load(&folder).ok().map(|w| (w.project.devices.len(), w.project.scenes.len()));
+            let _ = tx.send(Listing { folder, res, mtime, cut, project });
             c.request_repaint();
         });
         self.list_rx = Some(rx);
@@ -500,10 +508,11 @@ impl Browser {
     /// Called every frame: receive listings, poll for folder changes.
     pub fn tick(&mut self, core: &mut Core) {
         if let Some(rx) = &self.list_rx {
-            if let Ok(Listing { folder, res, mtime, cut }) = rx.try_recv() {
+            if let Ok(Listing { folder, res, mtime, cut, project }) = rx.try_recv() {
                 self.list_rx = None;
                 if folder == self.folder {
                     self.loading = false;
+                    self.project = project;
                     self.dir_mtime = mtime;
                     self.truncated = cut;
                     match res {
@@ -737,7 +746,7 @@ impl Browser {
                 }
             }
             // Tools: batch work on the folder or the selection, and video mode.
-            let tools = tool_button(ui, I::WRENCH, if tools_label { "Tools" } else { "" }, true).on_hover_text("Batch tools and video mode");
+            let tools = tool_button(ui, I::WRENCH, if tools_label { "Tools" } else { "" }, true).on_hover_text("Workbench, batch tools and video mode");
             egui::Popup::menu(&tools).show(|ui| {
                 ui.set_min_width(250.0);
                 let mut item = |ui: &mut Ui, cmd: Command, label: &str| {
@@ -755,6 +764,9 @@ impl Browser {
                     }
                     ui.separator();
                 }
+                item(ui, Command::Workbench, "Workbench: compare devices...");
+                item(ui, Command::OpenProject, "Open project...");
+                ui.separator();
                 item(ui, Command::BatchConvert, "Batch convert / resize...");
                 item(ui, Command::BatchRename, "Batch rename...");
                 item(ui, Command::ContactSheet, "Contact sheet...");
@@ -1136,6 +1148,9 @@ impl Browser {
                 ui.label(RichText::new(format!("{}  {err}", I::WARNING)).color(p.danger));
             });
             return;
+        }
+        if let Some((devices, scenes)) = self.project {
+            project_bar(ui, devices, scenes, &p, ev);
         }
         // Files dragged in from another program: Ctrl or Shift over the empty
         // area copies or moves them into this folder (the app decides; the
@@ -2271,6 +2286,21 @@ fn count_text(files: usize, folders: usize, total_files: usize, filtered: bool) 
 
 /// True when a mouse button went down inside `rect` this frame, on `ui`'s own
 /// layer (not on a window or menu above it).
+/// "This folder is a Lumen project (3 devices, 24 scenes). [Open Workbench]"
+fn project_bar(ui: &mut Ui, devices: usize, scenes: usize, p: &Palette, ev: &mut Vec<BrowserEvent>) {
+    let plural = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+    egui::Frame::new().fill(p.selected_bg).corner_radius(CornerRadius::same(radius::CARD)).inner_margin(egui::Margin::symmetric(10, 5)).outer_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 4 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(I::FLASK).size(size::ICON).color(p.accent));
+            ui.label(RichText::new(format!("This folder is a Lumen project ({}, {}).", plural(devices, "device"), plural(scenes, "scene"))).color(p.text));
+            if ui.button("Open Workbench").on_hover_text(super::tips::command_tip(Command::Workbench)).clicked() {
+                ev.push(BrowserEvent::Command(Command::Workbench));
+            }
+        });
+    });
+}
+
 /// What a screen reader says for a grid cell: "IMG_0012.jpg, 3 stars,
 /// flagged, Red label", or "Holiday, folder".
 fn cell_label(entry: &Entry, tag: Option<crate::tags::Tag>) -> String {
