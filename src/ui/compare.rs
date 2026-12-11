@@ -1510,7 +1510,13 @@ impl Compare {
                     Some(LoadState::Failed(e)) => pane.error = Some(e.clone()),
                     Some(LoadState::Preview(img)) => {
                         if pane.preview.is_none() {
-                            pane.preview = Some(GpuImage::new(&core.ctx, &format!("cmp-preview:{}", pane.path.display()), vec![img.clone()]));
+                            // The loader's preview is ready to show (an egui image); the
+                            // pane's GPU image takes RGBA (a preview is opaque, so the
+                            // premultiplied bytes are the same).
+                            let rgba = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, img.as_raw().to_vec());
+                            if let Some(rgba) = rgba {
+                                pane.preview = Some(GpuImage::new(&core.ctx, &format!("cmp-preview:{}", pane.path.display()), vec![std::sync::Arc::new(rgba)]));
+                            }
                         }
                         core.loader.request(&pane.path, 0, Some(side));
                     }
