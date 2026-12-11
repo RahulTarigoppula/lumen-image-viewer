@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use ffmpeg_next as ff;
 use image::RgbaImage;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 
 static INIT: Once = Once::new();
@@ -272,6 +272,16 @@ pub struct VFrame {
     pub kind: u8,
     pub rgba: Arc<RgbaImage>,
     pub native: Option<Arc<YuvFrame>>,
+    /// Converted for playback (see [`Cmd::QuickPlayback`]): fast colour
+    /// conversion, no native planes. Video mode converts a paused one again.
+    pub quick: bool,
+    /// The picture ready for the texture (playback frames only).
+    pub display: Option<Arc<egui::ColorImage>>,
+    /// Milliseconds the worker spent decoding and converting this frame.
+    pub decode_ms: f32,
+    pub convert_ms: f32,
+    /// Late frames the decoder passed over before this one.
+    pub late_skipped: u32,
 }
 
 pub enum Cmd {
@@ -284,6 +294,8 @@ pub enum Cmd {
     /// Play this file's sound into `Some` output, or none (follow with a
     /// seek so the sound starts at the current frame).
     Audio(Option<Arc<AudioShared>>),
+    /// Convert frames sent while playing quickly (see [`VFrame::quick`]).
+    QuickPlayback(bool),
     Quit,
 }
 
@@ -296,6 +308,9 @@ pub enum Event {
 pub struct Player {
     pub tx: Sender<Cmd>,
     pub rx: Receiver<Event>,
+    /// The video time on screen while playing (f64 bits; NaN: unknown).
+    /// The decoder skips converting frames that are already late.
+    clock: Arc<AtomicU64>,
 }
 
 /// Shared frame index (filled by the index thread once it finishes).
@@ -337,13 +352,16 @@ impl Player {
         let path = path.to_path_buf();
         // FFmpeg contexts are not Send: the worker is built on its own thread.
         let thread_info = info_tx.clone();
+        let clock = Arc::new(AtomicU64::new(f64::NAN.to_bits()));
+        let worker_clock = clock.clone();
         let spawned = std::thread::Builder::new().name("lumen-video".into()).spawn(move || {
             let opened = ff::format::input(&path).with_context(|| format!("Cannot open {}", path.display())).and_then(|input| {
                 let info = probe_input(&input, &path)?;
                 Ok((Worker::new(input, audio, index, cmd_rx, ev_tx.clone(), ctx.clone(), cache_bytes)?, info))
             });
             let mut worker = match opened {
-                Ok((w, info)) => {
+                Ok((mut w, info)) => {
+                    w.clock = worker_clock;
                     let _ = thread_info.send(Ok(info));
                     ctx.request_repaint();
                     w
@@ -363,11 +381,16 @@ impl Player {
         if let Err(e) = spawned {
             let _ = info_tx.send(Err(anyhow!("The video decoder failed to start: {e}")));
         }
-        (Player { tx: cmd_tx, rx: ev_rx }, info_rx)
+        (Player { tx: cmd_tx, rx: ev_rx, clock }, info_rx)
     }
 
     pub fn send(&self, c: Cmd) {
         let _ = self.tx.send(c);
+    }
+
+    /// Tell the decoder the video time on screen (`None`: paused or seeking).
+    pub fn set_clock(&self, t: Option<f64>) {
+        self.clock.store(t.unwrap_or(f64::NAN).to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -376,6 +399,9 @@ impl Drop for Player {
         let _ = self.tx.send(Cmd::Quit);
     }
 }
+
+/// Late frames the decoder passes over in a row at most.
+const MAX_LATE_RUN: u32 = 6;
 
 /// Memory for decoded frames kept by one worker for instant back-steps.
 const FRAME_CACHE_BYTES: usize = 512 << 20;
@@ -446,7 +472,10 @@ struct Worker {
     /// Commands received while a seek was decoding, run after it.
     backlog: VecDeque<Cmd>,
     quit: bool,
-    scaler: Option<(ff::software::scaling::Context, (ff::format::Pixel, u32, u32, u32, u32))>,
+    /// RGBA converters: for playback and for paused frames.
+    scalers: Vec<RgbaScaler>,
+    /// Frames sent while playing are converted quickly ([`Cmd::QuickPlayback`]).
+    quick_playback: bool,
     native: NativeConverter,
     out_size: (u32, u32),
     want_native: bool,
@@ -466,6 +495,13 @@ struct Worker {
     frame_dur: f64,
     /// Bytes of the latest decoded frame (sizes the skip window).
     frame_bytes_hint: usize,
+    /// Time the latest decode took, for the next frame sent.
+    decode_ms: f32,
+    /// See [`Player::set_clock`].
+    clock: Arc<AtomicU64>,
+    /// Late frames not converted in a row, and since the last frame sent.
+    late_run: u32,
+    late_skipped: u32,
 }
 
 impl Worker {
@@ -511,7 +547,8 @@ impl Worker {
             ctx,
             backlog: VecDeque::new(),
             quit: false,
-            scaler: None,
+            scalers: Vec::new(),
+            quick_playback: false,
             native: NativeConverter::default(),
             out_size: (vw, vh),
             want_native: false,
@@ -527,6 +564,10 @@ impl Worker {
             skip_before: f64::NEG_INFINITY,
             frame_dur: 1.0 / fps,
             frame_bytes_hint: 0,
+            decode_ms: 0.0,
+            clock: Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+            late_run: 0,
+            late_skipped: 0,
         })
     }
 
@@ -557,6 +598,7 @@ impl Worker {
                     },
                     Cmd::OutputSize(w, h) => self.out_size = (w.max(2), h.max(2)),
                     Cmd::Native(on) => self.want_native = on,
+                    Cmd::QuickPlayback(on) => self.quick_playback = on,
                     Cmd::Audio(a) => self.set_audio(a),
                 }
                 continue;
@@ -566,6 +608,7 @@ impl Worker {
                 let audio_low = self.audio.as_ref().map(|a| a.buffered_secs() < 0.4).unwrap_or(false) && self.aidx.is_some() && !self.demux_eof;
                 if self.tx.len() < 5 {
                     match self.next_output() {
+                        Some(i) if self.skip_late(i) => {}
                         Some(i) => {
                             if !self.send_cached(i) {
                                 return;
@@ -600,6 +643,7 @@ impl Worker {
                 Ok(Cmd::Seek { t, exact, gen }) => latest = Some((t, exact, gen)),
                 Ok(Cmd::OutputSize(w, h)) => self.out_size = (w.max(2), h.max(2)),
                 Ok(Cmd::Native(on)) => self.want_native = on,
+                Ok(Cmd::QuickPlayback(on)) => self.quick_playback = on,
                 Ok(Cmd::Audio(a)) => self.set_audio(a),
                 Ok(Cmd::Quit) => self.quit = true,
                 Ok(other) => self.backlog.push_back(other),
@@ -744,7 +788,9 @@ impl Worker {
     /// while seeking, whether the frame came before the cache window (such
     /// frames are not kept, so the cached run has no holes).
     fn decode_into_cache(&mut self) -> Option<(usize, bool)> {
+        let t0 = std::time::Instant::now();
         let f = self.next_frame()?;
+        self.decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let pts = self.frame_pts(&f);
         self.frame_bytes_hint = frame_bytes(&f);
         if pts < self.skip_before {
@@ -770,6 +816,23 @@ impl Worker {
         self.decode_into_cache().map(|(i, _)| i)
     }
 
+    /// While playing behind the clock: pass over cached frame `i` without
+    /// converting or sending it (the screen would skip it anyway), so the
+    /// decoder catches up. Never more than a few in a row, so the picture
+    /// still moves when decoding cannot keep up at all.
+    fn skip_late(&mut self, i: usize) -> bool {
+        let clock = f64::from_bits(self.clock.load(Ordering::Relaxed));
+        let pts = self.cache.frames[i].0;
+        if !super::playback::frame_is_late(pts, clock, self.frame_dur) || self.late_run >= MAX_LATE_RUN {
+            self.late_run = 0;
+            return false;
+        }
+        self.late_run += 1;
+        self.late_skipped += 1;
+        self.shown = Some(pts);
+        true
+    }
+
     /// Convert cached frame `i` and send it for display. False when the UI is gone.
     fn send_cached(&mut self, i: usize) -> bool {
         // Borrow the frame out of the cache while converting it (no copy).
@@ -778,8 +841,14 @@ impl Worker {
         let vf = self.to_vframe(&f);
         self.cache.frames[i].1 = f;
         self.shown = Some(pts);
+        // While playing ahead the UI repaints when the next frame is due
+        // (video mode) or polls; a repaint per decoded frame would only
+        // add UI frames. It is woken when it may be waiting for this one.
+        let wake = !self.playing || self.tx.is_empty();
         let ok = self.tx.send(Event::Frame(vf)).is_ok();
-        self.ctx.request_repaint();
+        if wake {
+            self.ctx.request_repaint();
+        }
         ok
     }
 
@@ -930,35 +999,57 @@ impl Worker {
     }
 
     fn to_vframe(&mut self, f: &ff::frame::Video) -> VFrame {
+        let t0 = std::time::Instant::now();
         let (ow, oh) = self.out_size;
-        let rgba = self.convert_rgba(f, ow, oh).unwrap_or_else(|_| RgbaImage::new(ow.max(1), oh.max(1)));
-        let native = if self.want_native { self.native_planes(f).ok().map(Arc::new) } else { None };
+        // While playing (in video mode): fast conversion, no native planes
+        // (metrics are measured on paused frames), and the texture image is
+        // made here instead of on the UI thread.
+        let quick = self.playing && self.quick_playback;
+        let rgba = self.convert_rgba(f, ow, oh, quick).unwrap_or_else(|_| RgbaImage::new(ow.max(1), oh.max(1)));
+        let native = if self.want_native && !quick { self.native_planes(f).ok().map(Arc::new) } else { None };
+        let display = quick.then(|| Arc::new(color_image(&rgba)));
+        let convert_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let decode_ms = std::mem::take(&mut self.decode_ms);
+        let late_skipped = std::mem::take(&mut self.late_skipped);
         let kind = match f.kind() {
             ff::picture::Type::I | ff::picture::Type::SI => b'I',
             ff::picture::Type::P | ff::picture::Type::SP => b'P',
             ff::picture::Type::B | ff::picture::Type::BI => b'B',
             _ => b'?',
         };
-        VFrame { gen: self.gen, pts: self.frame_pts(f), kind, rgba: Arc::new(rgba), native }
+        VFrame { gen: self.gen, pts: self.frame_pts(f), kind, rgba: Arc::new(rgba), native, quick, display, decode_ms, convert_ms, late_skipped }
     }
 
-    fn convert_rgba(&mut self, f: &ff::frame::Video, w: u32, h: u32) -> Result<RgbaImage> {
-        let key = (f.format(), f.width(), f.height(), w, h);
-        if self.scaler.as_ref().map(|(_, k)| *k != key).unwrap_or(true) {
-            let flags = if w < f.width() { ff::software::scaling::Flags::AREA } else { ff::software::scaling::Flags::BICUBIC };
-            let mut sc = ff::software::scaling::Context::get(f.format(), f.width(), f.height(), ff::format::Pixel::RGBA, w, h, flags | ff::software::scaling::Flags::ACCURATE_RND | ff::software::scaling::Flags::FULL_CHR_H_INT)?;
-            set_colorspace(&mut sc, f);
-            self.scaler = Some((sc, key));
-        }
-        let (sc, _) = self.scaler.as_mut().unwrap();
-        let mut out = ff::frame::Video::empty();
-        sc.run(f, &mut out)?;
+    /// The frame as RGBA at `w` x `h`. `quick` (playback): bilinear without
+    /// swscale's exact rounding and full chroma interpolation, several
+    /// times faster; paused frames are converted exactly.
+    fn convert_rgba(&mut self, f: &ff::frame::Video, w: u32, h: u32, quick: bool) -> Result<RgbaImage> {
+        let key = (f.format(), f.width(), f.height(), w, h, quick);
+        let i = match self.scalers.iter().position(|s| s.key == key) {
+            Some(i) => i,
+            None => {
+                // One for playback and one for paused frames.
+                if self.scalers.len() >= 2 {
+                    self.scalers.remove(0);
+                }
+                self.scalers.push(RgbaScaler::new(f, key)?);
+                self.scalers.len() - 1
+            }
+        };
+        let mut out = ff::frame::Video::new(ff::format::Pixel::RGBA, w, h);
+        self.scalers[i].run(f, &mut out)?;
         let stride = out.stride(0);
         let data = out.data(0);
-        let mut buf = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h as usize {
-            buf.extend_from_slice(&data[y * stride..y * stride + w as usize * 4]);
-        }
+        let row = w as usize * 4;
+        let buf = if stride == row {
+            data[..row * h as usize].to_vec()
+        } else {
+            let mut buf = Vec::with_capacity(row * h as usize);
+            for y in 0..h as usize {
+                buf.extend_from_slice(&data[y * stride..y * stride + row]);
+            }
+            buf
+        };
         RgbaImage::from_raw(w, h, buf).ok_or_else(|| anyhow!("bad frame"))
     }
 
@@ -1134,6 +1225,12 @@ fn luma_grid(f: &ff::frame::Video, gw: usize, gh: usize) -> Option<Vec<f32>> {
 /// Tell swscale which YUV matrix and range the source uses (it defaults to
 /// BT.601 limited, which renders HD video with wrong colors).
 fn set_colorspace(sc: &mut ff::software::scaling::Context, f: &ff::frame::Video) {
+    set_colorspace_raw(unsafe { sc.as_mut_ptr() }, f);
+}
+
+/// [`set_colorspace`] on a raw context (a sliced one passes it on to its
+/// slice contexts).
+fn set_colorspace_raw(sc: *mut ff::ffi::SwsContext, f: &ff::frame::Video) {
     use ff::color::Space;
     let cs = match f.color_space() {
         Space::BT709 => ff::ffi::SWS_CS_ITU709,
@@ -1153,8 +1250,82 @@ fn set_colorspace(sc: &mut ff::software::scaling::Context, f: &ff::frame::Video)
     unsafe {
         let coeffs = ff::ffi::sws_getCoefficients(cs as i32);
         let dst = ff::ffi::sws_getCoefficients(ff::ffi::SWS_CS_DEFAULT as i32);
-        ff::ffi::sws_setColorspaceDetails(sc.as_mut_ptr(), coeffs, full as i32, dst, 1, 0, 1 << 16, 1 << 16);
+        ff::ffi::sws_setColorspaceDetails(sc, coeffs, full as i32, dst, 1, 0, 1 << 16, 1 << 16);
     }
+}
+
+/// Key of an [`RgbaScaler`]: source format and size, output size, quick.
+type ScaleKey = (ff::format::Pixel, u32, u32, u32, u32, bool);
+
+/// A swscale context to RGBA that splits each frame over several threads
+/// (two videos at 4K or 60 fps need it: one thread converts too slowly).
+struct RgbaScaler {
+    ctx: *mut ff::ffi::SwsContext,
+    key: ScaleKey,
+}
+
+/// Threads each conversion uses: half the cores (decoders and the other
+/// video need the rest), at most 8.
+fn scale_threads() -> i32 {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    (cores / 2).clamp(1, 8) as i32
+}
+
+impl RgbaScaler {
+    fn new(f: &ff::frame::Video, key: ScaleKey) -> Result<RgbaScaler> {
+        use ff::software::scaling::Flags;
+        let (_, _, _, w, h, quick) = key;
+        let flags = if quick {
+            Flags::BILINEAR
+        } else if w < f.width() {
+            Flags::AREA | Flags::ACCURATE_RND | Flags::FULL_CHR_H_INT
+        } else {
+            Flags::BICUBIC | Flags::ACCURATE_RND | Flags::FULL_CHR_H_INT
+        };
+        unsafe {
+            let mut ctx = ff::ffi::sws_alloc_context();
+            if ctx.is_null() {
+                return Err(anyhow!("Cannot convert the video's frames"));
+            }
+            let c = &mut *ctx;
+            c.flags = flags.bits() as _;
+            c.threads = scale_threads();
+            c.src_w = f.width() as i32;
+            c.src_h = f.height() as i32;
+            c.src_format = ff::ffi::AVPixelFormat::from(f.format()) as i32;
+            c.dst_w = w as i32;
+            c.dst_h = h as i32;
+            c.dst_format = ff::ffi::AVPixelFormat::AV_PIX_FMT_RGBA as i32;
+            if ff::ffi::sws_init_context(ctx, std::ptr::null_mut(), std::ptr::null_mut()) < 0 {
+                ff::ffi::sws_free_context(&mut ctx);
+                return Err(anyhow!("Cannot convert the video's frames"));
+            }
+            set_colorspace_raw(ctx, f);
+            Ok(RgbaScaler { ctx, key })
+        }
+    }
+
+    fn run(&mut self, f: &ff::frame::Video, out: &mut ff::frame::Video) -> Result<()> {
+        let r = unsafe { ff::ffi::sws_scale_frame(self.ctx, out.as_mut_ptr(), f.as_ptr()) };
+        if r < 0 {
+            return Err(anyhow!("Cannot convert the frame ({r})"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RgbaScaler {
+    fn drop(&mut self) {
+        unsafe { ff::ffi::sws_free_context(&mut self.ctx) }
+    }
+}
+
+/// An RGBA picture as a texture image (video frames are opaque, so straight
+/// RGBA bytes are already premultiplied).
+pub fn color_image(img: &RgbaImage) -> egui::ColorImage {
+    let (w, h) = img.dimensions();
+    let pixels: Vec<egui::Color32> = bytemuck::cast_slice::<u8, [u8; 4]>(img.as_raw()).iter().map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], 255)).collect();
+    egui::ColorImage::new([w as usize, h as usize], pixels)
 }
 
 /// A representative frame (at ~10% of the duration) scaled to fit `max_side`.
