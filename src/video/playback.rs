@@ -188,6 +188,14 @@ pub fn frames_due(queue: impl IntoIterator<Item = f64>, target: f64, half: f64) 
     queue.into_iter().take_while(|p| *p <= target + half).count()
 }
 
+/// A decoded frame at `pts` is not worth converting while the picture on
+/// screen is at `clock` (frames `fd` long): a whole frame behind, the frame
+/// after it is due already. A clock that is not finite (paused, seeking)
+/// makes no frame late.
+pub fn frame_is_late(pts: f64, clock: f64, fd: f64) -> bool {
+    clock.is_finite() && fd > 0.0 && pts < clock - fd
+}
+
 /// Playback counters of one video (the dev hook's `state` shows them):
 /// frames shown, frames skipped because they came too late, times the
 /// picture was late because the decoder had no frame ready, and how evenly
@@ -197,6 +205,8 @@ pub struct PlayStats {
     pub presented: u64,
     pub skipped: u64,
     pub late: u64,
+    /// Late frames the decoder passed over without converting them.
+    pub decoder_skipped: u64,
     /// Frame changes timed against the one before.
     intervals: u64,
     /// Sum of squared timing errors of those changes, in ms^2.
@@ -245,9 +255,11 @@ impl PlayStats {
         }
     }
 
-    /// A decoded frame arrived that took `decode_ms` and `convert_ms`.
-    pub fn received(&mut self, decode_ms: f32, convert_ms: f32) {
+    /// A decoded frame arrived that took `decode_ms` and `convert_ms`; the
+    /// decoder passed over `passed` late frames before it.
+    pub fn received(&mut self, decode_ms: f32, convert_ms: f32, passed: u32) {
         self.received += 1;
+        self.decoder_skipped += passed as u64;
         self.decode_ms += decode_ms as f64;
         self.convert_ms += convert_ms as f64;
     }
@@ -275,9 +287,10 @@ impl PlayStats {
     pub fn text(&self) -> String {
         let n = self.received.max(1) as f64;
         format!(
-            "presented={} skipped={} late={} jitter_ms={:.2} max_err_ms={:.1} decode_ms={:.2} convert_ms={:.2} upload_ms={:.2}",
+            "presented={} skipped={} decoder_skipped={} late={} jitter_ms={:.2} max_err_ms={:.1} decode_ms={:.2} convert_ms={:.2} upload_ms={:.2}",
             self.presented,
             self.skipped,
+            self.decoder_skipped,
             self.late,
             self.jitter_ms(),
             self.max_err_ms,
@@ -410,6 +423,17 @@ mod tests {
     }
 
     #[test]
+    fn decoder_skips_only_frames_a_whole_frame_behind() {
+        let fd = 1.0 / 60.0;
+        assert!(!frame_is_late(2.0, 2.0, fd));
+        assert!(!frame_is_late(2.0 - 0.5 * fd, 2.0, fd));
+        assert!(frame_is_late(2.0 - 1.5 * fd, 2.0, fd));
+        // Paused or seeking: nothing is late.
+        assert!(!frame_is_late(0.0, f64::NAN, fd));
+        assert!(!frame_is_late(0.0, 2.0, 0.0));
+    }
+
+    #[test]
     fn play_stats_count_drops_lateness_and_jitter() {
         let t0 = Instant::now();
         let fd = 0.04;
@@ -434,7 +458,8 @@ mod tests {
         s.presented_at(10.0, t0 + Duration::from_secs(9), 2.0, 0);
         s.presented_at(10.0 + fd, t0 + Duration::from_secs(9) + Duration::from_millis(20), 2.0, 0);
         assert!((s.max_err_ms - 10.0).abs() < 1e-6);
-        s.received(4.0, 2.0);
+        s.received(4.0, 2.0, 3);
+        assert_eq!(s.decoder_skipped, 3);
         assert!(s.text().contains("decode_ms=4.00 convert_ms=2.00"));
     }
 

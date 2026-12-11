@@ -166,6 +166,8 @@ impl Opening {
         let index: engine::SharedIndex = Arc::new(Mutex::new(None));
         let with_audio = audio.is_some();
         let (player, info) = Player::open_async(path, audio, index.clone(), ctx.clone());
+        // Fast conversion while playing; `Source::refine` redoes a paused frame.
+        player.send(Cmd::QuickPlayback(true));
         Opening { path: path.to_path_buf(), player, index, info, audio: with_audio }
     }
 
@@ -211,6 +213,8 @@ struct Source {
     scope_tex: Option<egui::TextureHandle>,
     /// Playback counters for the dev hook.
     stats: PlayStats,
+    /// The pts of the last playback frame `refine` asked to convert again.
+    refined: Option<u64>,
 }
 
 impl Source {
@@ -266,6 +270,7 @@ impl Source {
             scope_job: Bg::new(),
             scope_tex: None,
             stats: PlayStats::default(),
+            refined: None,
         }
     }
 
@@ -362,7 +367,23 @@ impl Source {
         self.awaiting = true;
         self.seek_started = Some(Instant::now());
         self.stats.break_run();
+        self.player.set_clock(None);
         self.player.send(Cmd::Seek { t, exact, gen: self.gen });
+    }
+
+    /// Paused on a frame converted for playback: have the decoder convert it
+    /// again exactly, with its native planes for the metrics (it still has
+    /// the frame, so this is quick). Once per frame.
+    fn refine(&mut self) {
+        let Some(pts) = self.current.as_ref().filter(|f| f.quick).map(|f| f.pts) else { return };
+        if self.awaiting || self.refined == Some(pts.to_bits()) {
+            return;
+        }
+        self.refined = Some(pts.to_bits());
+        // Still at the end afterwards (Play then starts over).
+        let eof = self.eof;
+        self.seek(pts, true);
+        self.eof = eof;
     }
 
     fn set_native(&mut self, on: bool) {
@@ -397,7 +418,7 @@ impl Source {
         // times its size) stay with the current frame alone. A step back to a
         // remembered frame decodes it again at once (see `step`), which
         // brings its planes back.
-        let f = VFrame { native: None, ..f };
+        let f = VFrame { native: None, display: None, ..f };
         let pos = self.history.partition_point(|h| h.pts < f.pts - 1e-6);
         if self.history.get(pos).map(|h| (h.pts - f.pts).abs() < 1e-6).unwrap_or(false) {
             self.history[pos] = f;
@@ -443,7 +464,7 @@ impl Source {
                     if f.gen != self.gen {
                         continue;
                     }
-                    self.stats.received(f.decode_ms, f.convert_ms);
+                    self.stats.received(f.decode_ms, f.convert_ms, f.late_skipped);
                     let awaited = self.awaiting;
                     self.awaiting = false;
                     self.seek_started = None;
@@ -481,7 +502,11 @@ impl Source {
         }
         self.tex_key = key;
         let t0 = Instant::now();
-        let ci = rgba_to_color_image(&f.rgba);
+        // Playback frames come ready for the texture from the decoder thread.
+        let ci: egui::ImageData = match &f.display {
+            Some(d) => d.clone().into(),
+            None => Arc::new(rgba_to_color_image(&f.rgba)).into(),
+        };
         let opts = if nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
         match &mut self.tex {
             Some(t) => t.set(ci, opts),
@@ -507,10 +532,7 @@ impl Drop for Source {
 }
 
 pub(super) fn rgba_to_color_image(img: &RgbaImage) -> egui::ColorImage {
-    let (w, h) = img.dimensions();
-    // Video frames are opaque, so straight RGBA bytes are already premultiplied.
-    let pixels: Vec<Color32> = bytemuck::cast_slice::<u8, [u8; 4]>(img.as_raw()).iter().map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], 255)).collect();
-    egui::ColorImage::new([w as usize, h as usize], pixels)
+    engine::color_image(img)
 }
 
 /// |A - B| per channel times `gain`, with the mean and largest difference.
@@ -1626,6 +1648,7 @@ impl VideoMode {
         self.ui_last = None;
         for s in &mut self.sources {
             s.player.send(Cmd::Pause);
+            s.player.set_clock(None);
             s.stats.break_run();
         }
         if let Some(a) = self.audio_shared() {
@@ -1721,7 +1744,9 @@ impl VideoMode {
             let s = &mut self.sources[i];
             if delta == 1 {
                 if let Some(next) = s.queue.pop_front() {
-                    if (next.pts - t).abs() < 1e-3 || i == lead {
+                    // Not a frame converted for playback (the decoder still
+                    // has it and converts it exactly).
+                    if !next.quick && ((next.pts - t).abs() < 1e-3 || i == lead) {
                         s.set_current(next);
                         continue;
                     }
@@ -1803,6 +1828,8 @@ impl VideoMode {
             let s = &mut self.sources[i];
             let fd = s.frame_dur();
             let half = fd * 0.5;
+            // The decoder passes over frames already behind this.
+            s.player.set_clock(Some(target));
             // Show the newest due frame; older due ones came too late.
             let n = frames_due(s.queue.iter().map(|f| f.pts), target, half);
             if n > 0 {
@@ -2049,6 +2076,11 @@ impl VideoMode {
             }
         }
         self.advance_playback(&ctx);
+        if !self.playing {
+            for s in &mut self.sources {
+                s.refine();
+            }
+        }
         self.metrics_hooks(core);
         self.dev_report_step();
 
