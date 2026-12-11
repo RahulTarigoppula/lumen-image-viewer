@@ -4,6 +4,10 @@ wait 2000
 run Settings
 wait 2000
 shot settings.png
+# Tab shows the focus ring on the first control.
+key Tab
+wait 400
+shot settings_focus.png
 key Escape
 wait 800
 shot closed.png

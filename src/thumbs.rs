@@ -46,6 +46,8 @@ pub struct ThumbInfo {
     pub tex: TextureHandle,
     /// Original image dimensions when known.
     pub source_dims: Option<(u32, u32)>,
+    /// When the texture was uploaded: the browser fades it in from here.
+    pub ready_at: std::time::Instant,
 }
 
 pub enum Thumb<'a> {
@@ -269,7 +271,7 @@ impl ThumbService {
                             mipmap_mode: Some(egui::TextureFilter::Linear),
                         },
                     );
-                    self.textures.put(key, ThumbInfo { tex, source_dims: dims });
+                    self.textures.put(key, ThumbInfo { tex, source_dims: dims, ready_at: std::time::Instant::now() });
                 }
                 Err(e) if e == "stale" => {}
                 Err(_) => {
