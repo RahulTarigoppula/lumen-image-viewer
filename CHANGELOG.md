@@ -1,5 +1,75 @@
 # Changelog
 
+## 2.3.0 (in progress on dev/v2.3, not released)
+
+A review from three angles (speed, looks, ease of use) with 43 GitHub issues (#12 to #54, milestone v2.3), fixed on
+their own branches and merged here. `main` and the 2.2.0 release are unchanged.
+
+### Speed
+- Stepping to the next or previous image is sharp on its first frame: Lumen gets the next picture ready on the
+  graphics card while you look at the current one, and keeps the one you just left. Holding an arrow key loads
+  further ahead in the direction you are going (three pictures ahead, one behind).
+- Phone photos show a sharp quick preview right away while the full picture loads, not just a stretched thumbnail.
+  While part of a zoomed picture is still loading, the sharpest version already loaded is shown.
+- Thumbnails fill in from the top left, and the next screen of thumbnails is ready before you scroll to it; the
+  filmstrip loads the pictures nearest the current one first. Thumbnail work steps aside for the picture on screen,
+  and more pictures are preloaded at once on CPUs with many cores.
+- Big folders, especially on network drives, fill in while they are listed instead of showing a spinner until the
+  end. Sorting by Date taken or Dimensions is much faster on network drives, is remembered between runs, and settles
+  in steps instead of jumping once at the end.
+- Camera RAW files show sooner: Lumen uses the large JPEG preview stored in the file before developing the raw data,
+  and RAW files get thumbnails even without the Raw Image Extension. New setting RAW: show embedded JPEG (Settings,
+  Viewer) shows RAW files by the camera's own JPEG, at once.
+- HEIC, RAW and video folders that Explorer has shown before get their thumbnails from the Windows thumbnail cache.
+- Lumen starts at once even when the last folder is on a network drive that is offline (it opens Pictures instead);
+  changing folders, typing a path and stepping through pictures no longer wait on a slow or network drive.
+- Pasting a picture from the clipboard saves it in the background. The progress card of copy, move, rotate, undo and
+  metadata export has a Stop button; a stopped undo can be finished with Ctrl+Z.
+- Ratings, flags, labels and custom orders load in the background at startup and are saved without pausing the
+  window. Scrolling big folders with captions on is smoother (shortened names are worked out once).
+- Two videos side by side in video mode play much more smoothly: frames are converted on several threads and faster
+  while playing, frames that would show late are skipped before any work is done on them, and the picture reaches the
+  screen without a copy on the UI thread. A paused frame is still shown and measured with exact colors.
+- Compare: zooming four panes no longer stutters, large files show a quick preview at once, and the next scene of a
+  project is loaded ahead.
+
+### Looks
+- Pictures crossfade (140 ms) when you step to another image and when the full image replaces the quick preview
+  (off when Animated zoom is off); the loading spinner only shows after a quarter second.
+- In full screen the toolbar, caption and video controls fade and slide in and out; notifications fade out.
+- Thumbnails fade in over a soft placeholder, with rounded corners and a soft shadow.
+- One keyboard focus ring everywhere, shown only while you use the keyboard.
+- Empty folders, filters that hide everything, folders that can't be opened and "No file selected" show a proper
+  message with an icon and a button where it helps.
+- Better contrast: small grey text, the light theme's selection ring and hover meet WCAG AA.
+- The ? shortcut sheets in Compare and the slideshow are one opaque card with keycaps that follows the theme.
+- Captions, pane badges, pixel readouts and slideshow chips share one look.
+- The Windows title bar follows Lumen's light or dark theme (on Windows 11 also its panel colour).
+- The quick preview and large animation frames no longer shimmer when shown small; Settings marks the selected
+  section with an accent bar; Workbench section titles use sentence case.
+
+### Ease of use
+- In the viewer V shows pixel values, O cycles the inspect views and G shows the histogram, as in Compare. H and V no
+  longer flip the photo (and write it to the file) in the Lumen keys; flip from the menus or Ctrl+K. The FastStone
+  keys keep H and V. Slideshow keys can be changed in Settings > Keyboard and are listed in F1.
+- Ctrl+W no longer changes the desktop wallpaper in the Lumen keys. Set as wallpaper asks first, and Undo on its
+  message puts your previous wallpaper back.
+- The delete question has "Don't ask again" (Ctrl+Z brings deleted files back); deletes without a Recycle Bin always
+  ask.
+- Compare keeps your view when you go to the next or previous scene (mode, layout, histograms, pixel values, inspect
+  view, zoom and position, Align to A); a new Compare starts the way you left the last one; Show > Reset view.
+- P in the viewer compares the image on screen (with the next one, or with the selection when it includes it), and
+  Esc goes back to the viewer.
+- New setting Sharp pixels when zoomed in (Compare by default, everywhere or never), switched with N.
+- Drop an image on a Compare pane to replace it, or on the toolbar to add it (up to four); the pane menu can replace
+  or remove an image, show it in its folder or open it in the viewer.
+- The Workbench is at the top of the Tools menu, a folder that holds a project shows an Open Workbench bar, and
+  starting the Workbench in a new folder asks before creating a project, then opens Setup. Recent projects are in the
+  menu and the palette; the welcome card asks whether you browse photos or compare camera devices.
+- Screen readers name toolbar buttons and read each thumbnail's name, rating, flag, label and selection.
+- The viewer's info panel, filmstrip and histogram open as you left them ("Remember viewer panels"), and Lumen opens
+  where you closed it, on the same monitor while it is connected.
+
 ## 2.2.0 (28 November 2026)
 
 Everything left over from the 2.1 handoff (Explorer cut / paste and drop, undo of deletes, sharing, videos in the
