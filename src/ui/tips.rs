@@ -112,6 +112,7 @@ pub fn describe(c: Command) -> &'static str {
         MoveEarlier => "Arrange the folder by hand: the selected files move one place earlier",
         MoveLater => "Arrange the folder by hand: the selected files move one place later",
         CycleInspect => "Cycle clipping, false color, focus peaking, channels and HDR gain map views",
+        ToggleSharpPixels => "From 100% up, show each pixel as a sharp square instead of smoothing it",
         RoundReport => "One report for the whole project, with your company's branding: PowerPoint, PDF or web page",
         ReportBranding => "Company or team name, logo, accent color and footer line of every report",
         AlignToA => "Warp B-D onto A so phones with different lenses and crops line up pixel for pixel",

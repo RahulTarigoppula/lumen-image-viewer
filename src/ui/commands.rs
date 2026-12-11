@@ -150,6 +150,8 @@ pub enum Command {
     TogglePixelValues,
     /// Next inspect view (clipping, false color, peaking, channels).
     CycleInspect,
+    /// Sharp (unsmoothed) pixels when zoomed in, in the viewer or Compare.
+    ToggleSharpPixels,
     /// Select the flagged files in the browser.
     SelectFlagged,
     /// Type a folder path in the browser's address bar.
@@ -347,6 +349,7 @@ impl Command {
             ExportMetadataCsv => "Export metadata of images as CSV".into(),
             TogglePixelValues => "Pixel values under the pointer".into(),
             CycleInspect => "Inspect view: clipping, false color, peaking, channels, gain map".into(),
+            ToggleSharpPixels => "Sharp pixels when zoomed in".into(),
             SelectFlagged => "Select flagged files".into(),
             FocusAddress => "Type a folder path".into(),
             CopyImageText => "Copy text in image (OCR)".into(),
@@ -523,6 +526,7 @@ impl Command {
             ExportMetadataCsv => I::FILE_CSV,
             TogglePixelValues => I::EYEDROPPER,
             CycleInspect => I::EYE,
+            ToggleSharpPixels => I::CHECKERBOARD,
             SelectFlagged => I::FLAG,
             FocusAddress => I::TEXTBOX,
             CopyImageText => I::SCAN,
@@ -594,7 +598,7 @@ impl Command {
             Undo, Redo, Save, SaveAs, CopyImage, PasteImage, SetWallpaper, Print, ToggleInfo,
             ToggleHistogram, ToggleMagnifier, ToggleFilmstrip, PlayPause, SeekBack, SeekForward, ToggleMute, OpenWithEditor, Properties, FitWidth,
             FitHeight, OpenGpsMap, ToggleLockZoom, EditComment, RemoveMetadata, ChangeDates, ExportXmp,
-            CreateMultiPage, ImageStrip, CreateZip, ToggleAnalysis, RunMetrics, OpenProject, Workbench, BlindTest, MeasureProject, ShowExif, ShowMetadata, ExportMetadataCsv, TogglePixelValues, CycleInspect, SelectFlagged, FocusAddress, CopyImageText, MoveEarlier, MoveLater,
+            CreateMultiPage, ImageStrip, CreateZip, ToggleAnalysis, RunMetrics, OpenProject, Workbench, BlindTest, MeasureProject, ShowExif, ShowMetadata, ExportMetadataCsv, TogglePixelValues, CycleInspect, ToggleSharpPixels, SelectFlagged, FocusAddress, CopyImageText, MoveEarlier, MoveLater,
             RoundReport, ReportBranding,
         ]);
         // Compare's own commands (the palette offers them only in Compare).
@@ -641,7 +645,7 @@ impl Command {
         ]);
         v.extend((2..=9).map(OpenWithEditorN));
         v.extend([Properties, OpenGpsMap, EditComment, RemoveMetadata, ChangeDates, ExportXmp, CreateMultiPage, ImageStrip, CreateZip]);
-        v.extend([ToggleAnalysis, RunMetrics, OpenProject, Workbench, BlindTest, MeasureProject, ShowExif, ShowMetadata, ExportMetadataCsv, TogglePixelValues, CycleInspect, SelectFlagged, FocusAddress, CopyImageText, MoveEarlier, MoveLater]);
+        v.extend([ToggleAnalysis, RunMetrics, OpenProject, Workbench, BlindTest, MeasureProject, ShowExif, ShowMetadata, ExportMetadataCsv, TogglePixelValues, CycleInspect, ToggleSharpPixels, SelectFlagged, FocusAddress, CopyImageText, MoveEarlier, MoveLater]);
         v.extend([RoundReport, ReportBranding]);
         v.extend(Self::COMPARE);
         v.extend([NextPane, PrevPane]);

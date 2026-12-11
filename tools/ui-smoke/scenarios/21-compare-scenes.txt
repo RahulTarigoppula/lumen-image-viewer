@@ -1,0 +1,61 @@
+# Compare scene to scene: the view set up on one scene (histograms, an
+# inspect view, 100%) stays on Page Down and for the next Compare; N
+# switches sharp pixels; a file dropped on a pane replaces it, on the
+# toolbar it is added; P in the viewer compares the image on screen with
+# the next one and Esc goes back to it.
+@timeout 90
+open {media}\RoundA
+wait 2500
+run Workbench
+wait 4000
+key Enter
+wait 4000
+key G
+key O
+key Z
+wait 1500
+shot setup.png
+state
+key PageDown
+wait 4000
+shot next_scene_kept.png
+state
+key N
+wait 600
+shot sharp_toggled.png
+key N
+# Dropped on pane A: replaces it. On the toolbar: added as a third pane.
+osdrag 200 450 none {media}\Flat\noise_iso6400.jpg
+wait 600
+shot drop_hint.png
+osdrop
+wait 2500
+shot replaced.png
+osdrag 400 20 none {media}\Flat\portrait_tall.jpg
+wait 400
+osdrop
+wait 2500
+shot added.png
+state
+key Escape
+wait 1500
+# A plain Compare starts as the last one was set up.
+open {media}\Compare2
+wait 2500
+run SelectAll
+run Compare
+wait 3000
+shot remembered.png
+state
+key Escape
+wait 1000
+# P in the viewer: the image on screen and the next one; Esc goes back.
+open {media}\Compare3\scene_01_DeviceY.jpg
+wait 2500
+key P
+wait 3000
+shot from_viewer.png
+state
+key Escape
+wait 1500
+shot back_in_viewer.png

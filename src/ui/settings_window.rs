@@ -7,7 +7,7 @@ use super::icons as I;
 use super::theme::{self, mix, radius, size, text, Palette};
 use super::widgets::{self, section_title};
 use crate::app::Core;
-use crate::settings::{ExternalEditor, FitMode, Settings, ShowWhen, SortKey, ThemeChoice, ThumbCaption, WheelAction};
+use crate::settings::{ExternalEditor, FitMode, Settings, SharpPixels, ShowWhen, SortKey, ThemeChoice, ThumbCaption, WheelAction};
 use crate::ui::commands::Command;
 use crate::ui::keymap::{self, KeyMode, Keymap, Preset};
 use egui::KeyboardShortcut;
@@ -810,7 +810,22 @@ fn viewer(ui: &mut Ui, p: &Palette, s: &mut Settings) -> bool {
 
     section_title(ui, p, "Zoom");
     card(ui, p, |ui| {
-        changed |= toggle_row(ui, p, "Smooth zoom-in filtering", "Off shows crisp pixels when enlarging (good for pixel art).", &mut s.smooth_zoom_in);
+        changed |= row(ui, p, "Sharp pixels when zoomed in", "From 100% up each image pixel is a sharp square, so noise and sharpening show as they are. Elsewhere enlarged pixels are smoothed. N switches it.", |ui| {
+            let mut m = s.sharp_pixels();
+            let c = segmented_tips(
+                ui,
+                &mut m,
+                &[
+                    (SharpPixels::InCompare, SharpPixels::InCompare.label(), "Sharp in Compare, smoothed in the viewer"),
+                    (SharpPixels::Everywhere, SharpPixels::Everywhere.label(), "Sharp in Compare and the viewer"),
+                    (SharpPixels::Never, SharpPixels::Never.label(), "Always smoothed"),
+                ],
+            );
+            if c {
+                s.set_sharp_pixels(m);
+            }
+            c
+        });
         changed |= toggle_row(ui, p, "Animated zoom", "Ease between zoom levels.", &mut s.animate_zoom);
         changed |= toggle_row(ui, p, "Zoom navigator", "When an image is larger than the window, a small overview in the corner frames the part on screen. Drag it to pan.", &mut s.zoom_navigator);
         changed |= row(ui, p, "Magnifier zoom", "Magnification of the loupe.", |ui| {

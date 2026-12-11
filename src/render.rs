@@ -22,8 +22,44 @@ pub const TILE: u32 = 1024;
 pub const GUTTER: u32 = 2;
 /// The coarsest level is at most this big so it fits in one texture.
 pub const TOP_MAX: u32 = 1024;
-/// Most tiles uploaded per frame (see `GpuImage::paint`).
+/// Most tiles uploaded per frame, by all images together (see `GpuImage::paint`).
 const MAX_TILE_UPLOADS: usize = 2;
+/// Most time spent copying tiles per frame, by all images together.
+const UPLOAD_TIME: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Tiles uploaded and time spent on them so far in a frame: one budget for
+/// every image painted (four Compare panes zooming must not upload four
+/// times as much as one).
+#[derive(Clone, Copy, Default)]
+struct FrameUploads {
+    frame: u64,
+    tiles: usize,
+    spent: std::time::Duration,
+}
+
+impl FrameUploads {
+    fn id() -> egui::Id {
+        egui::Id::NULL.with("render-frame-uploads")
+    }
+
+    /// What this frame has used (nothing in a new frame).
+    fn get(ctx: &egui::Context) -> FrameUploads {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<FrameUploads>(Self::id())).filter(|u| u.frame == frame).unwrap_or(FrameUploads { frame, ..Default::default() })
+    }
+
+    fn left(&self, tiles: usize, spent: std::time::Duration) -> bool {
+        self.tiles + tiles < MAX_TILE_UPLOADS && self.spent + spent < UPLOAD_TIME
+    }
+
+    fn add(mut self, ctx: &egui::Context, tiles: usize, spent: std::time::Duration) {
+        if tiles > 0 {
+            self.tiles += tiles;
+            self.spent += spent;
+            ctx.data_mut(|d| d.insert_temp(Self::id(), self));
+        }
+    }
+}
 
 /// Build the halving pyramid for `img` (level 0 is `img` itself).
 pub fn build_pyramid(img: Arc<RgbaImage>) -> Vec<Arc<RgbaImage>> {
@@ -244,8 +280,9 @@ impl GpuImage {
         let started = Instant::now();
         // The copy below is timed; the driver upload of each tile (4 MB plus
         // mipmaps) happens later when the frame is painted, so the number of
-        // tiles per frame is capped as well. The coarse level fills in meanwhile.
-        let budget = std::time::Duration::from_millis(8);
+        // tiles per frame is capped as well, for all images together. The
+        // coarse level fills in meanwhile.
+        let frame = FrameUploads::get(ctx);
         let mut uploads = 0;
         let mut pending = false;
 
@@ -305,7 +342,7 @@ impl GpuImage {
                 Pos2::new(dest.min.x + tx as f32 * sx, dest.min.y + ty as f32 * sy),
                 Pos2::new(dest.min.x + (tx + tw) as f32 * sx, dest.min.y + (ty + th) as f32 * sy),
             );
-            if level.tiles[idx].is_none() && (uploads < MAX_TILE_UPLOADS && started.elapsed() < budget || meshes.is_empty() && li == self.pyramid.len() - 1) {
+            if level.tiles[idx].is_none() && (frame.left(uploads, started.elapsed()) || meshes.is_empty() && li == self.pyramid.len() - 1) {
                 uploads += 1;
                 let ci = to_color_image_gutter(&level_img, tx, ty, tw, th, GUTTER);
                 level.tiles[idx] = Some(ctx.load_texture(format!("{}#{li}{tag}/{idx}", self.name), ci, opts));
@@ -355,6 +392,7 @@ impl GpuImage {
                 }
             }
         }
+        frame.add(ctx, uploads, started.elapsed());
         for (tex, rect, uv) in meshes {
             let mut mesh = egui::Mesh::with_texture(tex);
             mesh.add_rect_with_uv(rect, uv, tint);
@@ -538,6 +576,24 @@ mod tests {
         assert!(cover(left, (1500, 600), |i| i == 0).is_some());
         // The whole image of a 2x2-tile level.
         assert_eq!(cover(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), (2048, 1100), all).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn upload_budget_is_shared_by_the_frame() {
+        let ctx = egui::Context::default();
+        let zero = std::time::Duration::ZERO;
+        let f = FrameUploads::get(&ctx);
+        assert!(f.left(0, zero) && f.left(MAX_TILE_UPLOADS - 1, zero) && !f.left(MAX_TILE_UPLOADS, zero));
+        assert!(!f.left(0, UPLOAD_TIME));
+        // A second image in the same frame gets what the first left over.
+        f.add(&ctx, MAX_TILE_UPLOADS - 1, std::time::Duration::from_millis(1));
+        let g = FrameUploads::get(&ctx);
+        assert_eq!(g.tiles, MAX_TILE_UPLOADS - 1);
+        assert!(!g.left(1, zero) && g.left(0, zero));
+        // The next frame starts afresh.
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        assert_eq!(FrameUploads::get(&ctx).tiles, 0);
     }
 
     #[test]

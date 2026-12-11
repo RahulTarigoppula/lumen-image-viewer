@@ -68,6 +68,74 @@ impl ShowWhen {
     }
 }
 
+/// Where enlarged pixels are drawn as sharp squares instead of smoothed
+/// (from 100% up): image-quality work looks at noise and sharpening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SharpPixels {
+    #[default]
+    InCompare,
+    Everywhere,
+    Never,
+}
+
+impl SharpPixels {
+    pub const ALL: [SharpPixels; 3] = [SharpPixels::InCompare, SharpPixels::Everywhere, SharpPixels::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SharpPixels::InCompare => "In Compare",
+            SharpPixels::Everywhere => "Everywhere",
+            SharpPixels::Never => "Never",
+        }
+    }
+
+    /// Sharp in Compare (`compare`) or in the viewer.
+    pub fn applies(self, compare: bool) -> bool {
+        match self {
+            SharpPixels::InCompare => compare,
+            SharpPixels::Everywhere => true,
+            SharpPixels::Never => false,
+        }
+    }
+
+    /// The choice that flips sharp pixels where the toggle was used (Compare
+    /// or the viewer), changing the other place as little as possible.
+    pub fn toggled(self, compare: bool) -> SharpPixels {
+        match (compare, self.applies(compare)) {
+            (true, true) => SharpPixels::Never,
+            (true, false) => SharpPixels::InCompare,
+            (false, true) => SharpPixels::InCompare,
+            (false, false) => SharpPixels::Everywhere,
+        }
+    }
+}
+
+/// How Compare was set up last (view mode, layout, overlays), so the next
+/// Compare starts the same way. Names, not types, so this crate does not
+/// depend on the UI and an unknown name falls back to the default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompareSetup {
+    /// "SideBySide", "Split" or "Difference".
+    pub mode: String,
+    /// "Auto", "Columns", "Rows" or "Grid".
+    pub arrange: String,
+    pub sync: bool,
+    /// Match pixels instead of framing.
+    pub pixel_basis: bool,
+    pub histograms: bool,
+    pub camera_strip: bool,
+    pub pixel_values: bool,
+    /// Inspect view name ("Off", "Clipping", ...).
+    pub inspect: String,
+}
+
+impl Default for CompareSetup {
+    fn default() -> Self {
+        Self { mode: "SideBySide".into(), arrange: "Auto".into(), sync: true, pixel_basis: false, histograms: false, camera_strip: false, pixel_values: false, inspect: "Off".into() }
+    }
+}
+
 /// What the second line of the viewer caption shows (camera settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -242,7 +310,13 @@ pub struct Settings {
     pub open_viewer_fullscreen: bool,
     pub viewer_background: [u8; 3],
     pub checkerboard_alpha: bool,
+    /// Before 2.3: false showed sharp pixels from 200% up everywhere. Read
+    /// with [`Settings::sharp_pixels`].
     pub smooth_zoom_in: bool,
+    /// Where pixels are sharp when zoomed in (`None`: from `smooth_zoom_in`).
+    pub sharp_pixels: Option<SharpPixels>,
+    /// Compare's last view setup (`None`: the defaults).
+    pub compare_setup: Option<CompareSetup>,
     pub animate_zoom: bool,
     /// Viewer and Compare: a small overview with the visible part framed
     /// while the image is larger than the window (drag it to pan).
@@ -375,6 +449,8 @@ impl Default for Settings {
             viewer_background: [14, 14, 16],
             checkerboard_alpha: true,
             smooth_zoom_in: true,
+            sharp_pixels: None,
+            compare_setup: None,
             animate_zoom: true,
             zoom_navigator: true,
             loop_navigation: false,
@@ -538,6 +614,17 @@ impl Settings {
         self.edge_panels = m != ShowWhen::Never;
     }
 
+    /// Where pixels are sharp when zoomed in. A file from before the choice
+    /// existed: smoothing turned off meant sharp everywhere.
+    pub fn sharp_pixels(&self) -> SharpPixels {
+        self.sharp_pixels.unwrap_or(if self.smooth_zoom_in { SharpPixels::InCompare } else { SharpPixels::Everywhere })
+    }
+
+    pub fn set_sharp_pixels(&mut self, m: SharpPixels) {
+        self.sharp_pixels = Some(m);
+        self.smooth_zoom_in = m != SharpPixels::Everywhere;
+    }
+
     pub fn push_recent(&mut self, folder: &std::path::Path) {
         self.recent_folders.retain(|p| p != folder);
         self.recent_folders.insert(0, folder.to_path_buf());
@@ -603,6 +690,40 @@ mod tests {
         assert!(!s.edge_panels);
         assert!(ShowWhen::FullScreen.applies(true) && !ShowWhen::FullScreen.applies(false));
         assert!(ShowWhen::Always.applies(false) && !ShowWhen::Never.applies(true));
+    }
+
+    #[test]
+    fn sharp_pixels_migrates_and_toggles() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.sharp_pixels(), SharpPixels::InCompare);
+        let s: Settings = serde_json::from_str(r#"{"smooth_zoom_in": false}"#).unwrap();
+        assert_eq!(s.sharp_pixels(), SharpPixels::Everywhere);
+        let mut s = Settings::default();
+        s.set_sharp_pixels(SharpPixels::Never);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.sharp_pixels(), SharpPixels::Never);
+        assert!(SharpPixels::InCompare.applies(true) && !SharpPixels::InCompare.applies(false));
+        // The toggle flips the place it is used in.
+        for m in SharpPixels::ALL {
+            for compare in [true, false] {
+                assert_ne!(m.toggled(compare).applies(compare), m.applies(compare), "{m:?} compare={compare}");
+            }
+        }
+        assert_eq!(SharpPixels::InCompare.toggled(false), SharpPixels::Everywhere);
+        assert_eq!(SharpPixels::Everywhere.toggled(false), SharpPixels::InCompare);
+    }
+
+    #[test]
+    fn compare_setup_defaults_and_round_trips() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.compare_setup.is_none());
+        let d = CompareSetup::default();
+        assert!(d.sync && d.mode == "SideBySide" && d.inspect == "Off");
+        let c: CompareSetup = serde_json::from_str(r#"{"histograms": true}"#).unwrap();
+        assert!(c.histograms && c.sync && c.arrange == "Auto");
+        let s = Settings { compare_setup: Some(CompareSetup { mode: "Split".into(), pixel_values: true, ..Default::default() }), ..Default::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.compare_setup, s.compare_setup);
     }
 
     #[test]
