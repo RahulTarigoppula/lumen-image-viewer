@@ -198,7 +198,7 @@ fn cover(norm: Rect, size: (u32, u32), resident: impl Fn(usize) -> bool) -> Opti
     Some(out)
 }
 
-fn tex_options(nearest: bool) -> TextureOptions {
+pub(crate) fn tex_options(nearest: bool) -> TextureOptions {
     TextureOptions {
         magnification: if nearest { egui::TextureFilter::Nearest } else { egui::TextureFilter::Linear },
         minification: egui::TextureFilter::Linear,

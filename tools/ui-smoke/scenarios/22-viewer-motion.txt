@@ -1,0 +1,27 @@
+# Viewer motion: the crossfade between pictures, the full-screen bar and
+# caption fading out when idle and back on a mouse move, and a toast fading
+# out. The mid-fade shots depend on timing; the others should be settled.
+open {media}\RoundA\DeviceX\scene_01.jpg
+wait 3000
+run NextImage
+wait 40
+shot crossfade_mid.png
+wait 600
+shot crossfade_done.png
+run CopyPath
+wait 300
+shot toast.png
+wait 2700
+shot toast_gone.png
+run ToggleFullscreen
+wait 1000
+hover 640 300
+wait 300
+shot fullscreen_bar.png
+wait 3500
+shot fullscreen_idle.png
+hover 640 760
+wait 400
+shot fullscreen_bar_back.png
+run ToggleFullscreen
+wait 800

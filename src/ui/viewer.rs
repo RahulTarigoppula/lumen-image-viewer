@@ -112,6 +112,51 @@ struct SpareGpu {
     warm: bool,
 }
 
+/// What was painted for the file on screen, so the next picture can fade in over it.
+#[derive(Clone)]
+enum FadeSrc {
+    /// The full image (in `gpu` or, once stepped away from, `gpu_spare`).
+    Gpu(GpuKey),
+    /// A thumbnail, quick preview or animation frame.
+    Tex(egui::TextureHandle),
+}
+
+#[derive(Clone)]
+struct Drawn {
+    path: PathBuf,
+    /// The full image, not a thumbnail or quick preview.
+    full: bool,
+    src: FadeSrc,
+    rect: Rect,
+    zoom: f32,
+    nearest: bool,
+    /// The egui pass it was painted in (a gap means it is no longer on screen).
+    pass: u64,
+}
+
+struct Fade {
+    from: Drawn,
+    start: Instant,
+}
+
+/// Length of the crossfade between pictures.
+const FADE_SECS: f32 = 0.14;
+/// Loading spinners show only once a load has taken this long.
+const SPINNER_DELAY: Duration = Duration::from_millis(250);
+
+/// Whether going from what was painted (`last_path`, `last_full`) to
+/// (`path`, `full`) crossfades: another file, or the full image replacing
+/// the thumbnail or quick preview.
+fn fade_wanted(last_path: &Path, last_full: bool, path: &Path, full: bool) -> bool {
+    last_path != path || (!last_full && full)
+}
+
+/// Opacity of the incoming picture `secs` into a crossfade (ease-out).
+fn fade_alpha(secs: f32) -> f32 {
+    let t = (secs / FADE_SECS).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 /// GPU copies kept besides the image on screen (so about three in all).
 const GPU_SPARES: usize = 2;
 /// Most texture memory the spare copies may hold together.
@@ -349,6 +394,11 @@ pub struct Viewer {
     /// Pyramid of an edited image being built off the UI thread.
     gpu_build: Option<(PathBuf, GpuKey, Receiver<Vec<Arc<RgbaImage>>>)>,
     preview_tex: Option<(PathBuf, egui::TextureHandle)>,
+    /// The picture painted last pass and the crossfade away from an earlier one.
+    drawn: Option<Drawn>,
+    fade: Option<Fade>,
+    /// When the file on screen started loading (for the delayed spinner).
+    loading_since: Option<(PathBuf, Instant)>,
     anim: Option<Anim>,
     /// The loader keep set from the last `request_loads` (current first).
     keep: Vec<PathBuf>,
@@ -427,6 +477,9 @@ impl Viewer {
             step_dir: 1,
             gpu_build: None,
             preview_tex: None,
+            drawn: None,
+            fade: None,
+            loading_since: None,
             anim: None,
             keep: Vec::new(),
             refit_on_size: None,
@@ -1192,10 +1245,22 @@ impl Viewer {
             let dest = Rect::from_min_size(min, Vec2::new(draw_w, draw_h));
             crate::analysis_ui::canvas::publish(ui.ctx(), crate::analysis_ui::canvas::Slot::A, dest, disp, view);
             let painter = ui.painter().with_clip_rect(view);
-            if has_alpha && core.settings.checkerboard_alpha {
-                render::paint_checkerboard(&painter, dest.intersect(view), 10.0, p.dark);
-            }
             let nearest = core.settings.sharp_pixels().applies(false) && self.zoom >= 1.0;
+            // A video or an edit tool's preview paints instead of the image (no crossfade).
+            let tool_draws = self.tool.as_ref().is_some_and(|t| !t.show_original && t.preview.is_some());
+            let alpha = if is_video || tool_draws {
+                self.fade = None;
+                self.drawn = None;
+                1.0
+            } else {
+                self.begin_fade(ui, core, &painter, view, &path, Some(true))
+            };
+            // The incoming picture (and its checkerboard) fade in over the outgoing one.
+            let mut faded = painter.clone();
+            faded.multiply_opacity(alpha);
+            if has_alpha && core.settings.checkerboard_alpha {
+                render::paint_checkerboard(&faded, dest.intersect(view), 10.0, p.dark);
+            }
             let mut drawn = false;
             if is_video {
                 if let Some((title, why)) = self.video.unavailable() {
@@ -1209,8 +1274,10 @@ impl Viewer {
                         mesh.add_rect_with_uv(dest, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                         painter.add(egui::Shape::mesh(mesh));
                     }
-                    let r = Rect::from_center_size(dest.intersect(view).center(), Vec2::splat(28.0));
-                    egui::Spinner::new().size(28.0).paint_at(ui, r);
+                    if self.spinner_due(ui.ctx(), &path) {
+                        let r = Rect::from_center_size(dest.intersect(view).center(), Vec2::splat(28.0));
+                        egui::Spinner::new().size(28.0).paint_at(ui, r);
+                    }
                 }
                 // A click on the picture plays or pauses it (not one between
                 // the toolbar's buttons).
@@ -1230,13 +1297,19 @@ impl Viewer {
                 }
             }
             if !drawn {
+                let pass = ui.ctx().cumulative_pass_nr();
+                self.loading_since = None;
+                self.drawn = None;
                 if let Some(frames) = state_ready.as_ref().and_then(|l| l.decoded.frames.clone()).filter(|_| edit_img.is_none()) {
-                    self.paint_animation(ui, &painter, &path, &frames, dest);
-                } else if let Some((_, _, g)) = &mut self.gpu {
-                    let pending = g.paint(ui.ctx(), &painter, dest, view, self.zoom, nearest, Color32::WHITE);
+                    let shown = self.paint_animation(ui, &faded, &path, &frames, dest);
+                    self.drawn = shown.map(|(tex, rect)| Drawn { path: path.clone(), full: true, src: FadeSrc::Tex(tex), rect, zoom: self.zoom, nearest, pass });
+                } else if let Some((gp, key, g)) = &mut self.gpu {
+                    let pending = g.paint(ui.ctx(), &faded, dest, view, self.zoom, nearest, Color32::WHITE);
+                    self.drawn = Some(Drawn { path: gp.clone(), full: true, src: FadeSrc::Gpu(*key), rect: dest, zoom: self.zoom, nearest, pass });
                     // Nothing left to upload for the image on screen: get the
-                    // next one ready so it is sharp on its first frame.
-                    if !pending && self.zoom_target.is_none() && !self.has_tool() && self.gpu_build.is_none() {
+                    // next one ready so it is sharp on its first frame (after a
+                    // crossfade, which may still need the outgoing spare copy).
+                    if !pending && self.fade.is_none() && self.zoom_target.is_none() && !self.has_tool() && self.gpu_build.is_none() {
                         self.prewarm_neighbour(ui, core, view, ppp);
                     }
                 }
@@ -1293,6 +1366,8 @@ impl Viewer {
                 self.paint_pixel_values(ui, core, dest, view);
             }
         } else if let Some((title, why)) = is_video.then(|| self.video.unavailable()).flatten() {
+            self.fade = None;
+            self.drawn = None;
             self.video_card(ui, &p, view, &path, title, &why);
             self.nav_input(ui, &resp, core, &mut ev, false);
         } else {
@@ -1300,6 +1375,8 @@ impl Viewer {
             match core.loader.state(&path) {
                 Some(LoadState::Failed(err)) => {
                     let err = err.clone();
+                    self.fade = None;
+                    self.drawn = None;
                     ui.painter().text(view.center() - Vec2::new(0.0, 28.0), Align2::CENTER_CENTER, I::IMAGE_BROKEN, FontId::proportional(42.0), p.faint);
                     ui.painter().text(view.center() + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, file_name(&path), FontId::proportional(14.0), p.text);
                     let galley = ui.painter().layout(err, FontId::proportional(12.5), p.muted, (view.width() - 80.0).min(620.0));
@@ -1310,7 +1387,8 @@ impl Viewer {
                     let mut shown = false;
                     if let Some(LoadState::Preview(img)) = core.loader.state(&path) {
                         if !matches!(&self.preview_tex, Some((pp, _)) if pp == &path) {
-                            let tex = ui.ctx().load_texture(format!("preview:{}", path.display()), img.clone(), egui::TextureOptions::LINEAR);
+                            // Mipmapped: the quick preview is often drawn well below its size.
+                            let tex = ui.ctx().load_texture(format!("preview:{}", path.display()), img.clone(), render::tex_options(false));
                             self.preview_tex = Some((path.clone(), tex));
                         }
                     }
@@ -1336,13 +1414,24 @@ impl Viewer {
                             }
                         };
                         let r = Rect::from_center_size(self.fit_area(view, self.auto_fit.unwrap_or(FitMode::FitLarge)).center(), target);
-                        let mut mesh = egui::Mesh::with_texture(tex.id());
-                        mesh.add_rect_with_uv(r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        ui.painter().add(egui::Shape::mesh(mesh));
+                        let painter = ui.painter().clone();
+                        let alpha = self.begin_fade(ui, core, &painter, view, &path, Some(false));
+                        let mut faded = painter;
+                        faded.multiply_opacity(alpha);
+                        paint_tex(&faded, tex.id(), r);
+                        let pass = ui.ctx().cumulative_pass_nr();
+                        self.drawn = Some(Drawn { path: path.clone(), full: false, src: FadeSrc::Tex(tex), rect: r, zoom: self.zoom, nearest: false, pass });
                         shown = true;
+                    } else {
+                        // Nothing to show yet: the outgoing picture still fades out.
+                        let painter = ui.painter().clone();
+                        self.begin_fade(ui, core, &painter, view, &path, None);
+                        self.drawn = None;
                     }
-                    let spinner_at = if shown { Rect::from_center_size(view.right_bottom() - Vec2::new(30.0, 30.0), Vec2::splat(20.0)) } else { Rect::from_center_size(view.center(), Vec2::splat(28.0)) };
-                    egui::Spinner::new().size(spinner_at.width()).paint_at(ui, spinner_at);
+                    if self.spinner_due(ui.ctx(), &path) {
+                        let spinner_at = if shown { Rect::from_center_size(view.right_bottom() - Vec2::new(30.0, 30.0), Vec2::splat(20.0)) } else { Rect::from_center_size(view.center(), Vec2::splat(28.0)) };
+                        egui::Spinner::new().size(spinner_at.width()).paint_at(ui, spinner_at);
+                    }
                 }
             }
             // Still allow navigation while loading.
@@ -1352,9 +1441,15 @@ impl Viewer {
         // ---- Overlays
         // The caption sits top-left: hide it while a top/left pop-out panel covers that corner.
         let caption_covered = matches!(self.edge.open, Some(Edge::Top) | Some(Edge::Left));
-        if (core.settings.fullscreen_caption || !fullscreen) && !caption_covered {
+        let caption_on = (core.settings.fullscreen_caption || !fullscreen) && !caption_covered;
+        let caption_t = overlay_fade(ui, "viewer-caption-fade", caption_on);
+        if caption_t > 0.0 {
             let exif = if !is_video && core.settings.caption_exif.applies(fullscreen) { self.caption_exif_line(ui.ctx(), &path, &core.settings.caption_fields) } else { None };
-            self.overlay_caption(ui, core, view, size, &path, exif);
+            // Fades in and out, sliding up as it goes.
+            let opacity = ui.opacity();
+            ui.multiply_opacity(caption_t);
+            self.overlay_caption(ui, core, view.translate(Vec2::new(0.0, -(1.0 - caption_t) * OVERLAY_SLIDE)), size, &path, exif);
+            ui.set_opacity(opacity);
         }
         if self.show_histogram {
             self.histogram_overlay(ui, core, view, &path);
@@ -1367,8 +1462,13 @@ impl Viewer {
         // Windowed, the bar always shows (FastStone users work from it); full
         // screen it hides after a moment, but never while one of its menus is open.
         let bar_shown = !idle || near_bottom || !fullscreen || popup;
-        if bar_shown {
-            self.bottom_bar(ui, core, view, size.is_some(), &mut ev);
+        // It fades and slides down out of the way; the pointer hides once it is gone.
+        let bar_t = overlay_fade(ui, "viewer-bar-fade", bar_shown);
+        if bar_t > 0.0 {
+            let opacity = ui.opacity();
+            ui.multiply_opacity(bar_t);
+            self.bottom_bar(ui, core, view.translate(Vec2::new(0.0, (1.0 - bar_t) * OVERLAY_SLIDE)), size.is_some(), &mut ev);
+            ui.set_opacity(opacity);
         } else if fullscreen && self.crop.is_none() && self.tool.is_none() && !edge_open {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
@@ -1376,9 +1476,16 @@ impl Viewer {
         // mouse while it plays (paused, it stays).
         if is_video && size.is_some() {
             let near = hover.is_some_and(|pos| pos.y > view.max.y - 64.0 - crate::video::inline::BAR_H - 40.0);
-            if !idle || near || popup || !self.video.playing() || self.video.scrubbing() {
-                let bottom = if bar_shown { view.max.y - 64.0 } else { view.max.y - 12.0 };
-                if let Some(c) = self.video.transport(ui, &p, &mut core.settings.video, view, bottom) {
+            let want = !idle || near || popup || !self.video.playing() || self.video.scrubbing();
+            let t = overlay_fade(ui, "viewer-transport-fade", want);
+            if t > 0.0 {
+                // Follows the toolbar down as it hides.
+                let bottom = view.max.y - 12.0 - 52.0 * bar_t + (1.0 - t) * OVERLAY_SLIDE;
+                let opacity = ui.opacity();
+                ui.multiply_opacity(t);
+                let cmd = self.video.transport(ui, &p, &mut core.settings.video, view, bottom);
+                ui.set_opacity(opacity);
+                if let Some(c) = cmd {
                     ev.push(ViewerEvent::Command(c));
                 }
             }
@@ -1402,13 +1509,83 @@ impl Viewer {
     /// and the least recent ones over the count and memory caps.
     fn trim_spare_gpu(&mut self, core: &Core) {
         let keep = &self.keep;
-        self.gpu_spare.retain(|s| keep.contains(&s.path) && core.loader.get_ready(&s.path).is_some_and(|l| GpuKey::decoded(&l) == s.key));
+        // The picture fading out (or about to) stays for the crossfade.
+        let fading: Vec<(&Path, GpuKey)> = self
+            .drawn
+            .iter()
+            .chain(self.fade.as_ref().map(|f| &f.from))
+            .filter_map(|d| match d.src {
+                FadeSrc::Gpu(k) => Some((d.path.as_path(), k)),
+                FadeSrc::Tex(_) => None,
+            })
+            .collect();
+        self.gpu_spare.retain(|s| fading.contains(&(s.path.as_path(), s.key)) || keep.contains(&s.path) && core.loader.get_ready(&s.path).is_some_and(|l| GpuKey::decoded(&l) == s.key));
         self.gpu_spare.truncate(GPU_SPARES);
         let mut total = 0u64;
         self.gpu_spare.retain(|s| {
             total += s.img.resident_bytes();
             total <= GPU_SPARE_BYTES
         });
+    }
+
+    /// Before painting `path` (`full`: the full image or the preview; None:
+    /// nothing to paint yet): start a crossfade if last pass showed another
+    /// file or its preview, paint the outgoing picture, and return the
+    /// opacity of the incoming one. Off with Animated zoom.
+    fn begin_fade(&mut self, ui: &Ui, core: &Core, painter: &egui::Painter, view: Rect, path: &Path, full: Option<bool>) -> f32 {
+        if !core.settings.animate_zoom {
+            self.fade = None;
+            return 1.0;
+        }
+        let pass = ui.ctx().cumulative_pass_nr();
+        if let Some(d) = &self.drawn {
+            // Painted last pass (not before a slideshow or another mode).
+            let recent = d.pass + 1 >= pass;
+            let changed = full.is_none_or(|f| fade_wanted(&d.path, d.full, path, f));
+            if recent && changed {
+                self.fade = Some(Fade { from: d.clone(), start: Instant::now() });
+            }
+        }
+        let Some(f) = &self.fade else { return 1.0 };
+        let secs = f.start.elapsed().as_secs_f32();
+        if secs >= FADE_SECS {
+            self.fade = None;
+            return 1.0;
+        }
+        let a = fade_alpha(secs);
+        let from = f.from.clone();
+        // The full image fades in over its own preview; another file's
+        // picture fades out under the new one.
+        let mut out = painter.clone();
+        out.multiply_opacity(if from.path == path && full == Some(true) { 1.0 } else { 1.0 - a });
+        match &from.src {
+            FadeSrc::Tex(t) => paint_tex(&out, t.id(), from.rect),
+            FadeSrc::Gpu(key) => {
+                if let Some(s) = self.gpu_spare.iter_mut().find(|s| s.path == from.path && s.key == *key) {
+                    s.img.paint(ui.ctx(), &out, from.rect, view, from.zoom, from.nearest, Color32::WHITE);
+                }
+            }
+        }
+        ui.ctx().request_repaint();
+        a
+    }
+
+    /// Whether `path` has been loading long enough to show a spinner (quick
+    /// loads never flash one).
+    fn spinner_due(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        let since = match &self.loading_since {
+            Some((p, t)) if p == path => *t,
+            _ => {
+                let t = Instant::now();
+                self.loading_since = Some((path.to_path_buf(), t));
+                t
+            }
+        };
+        let waited = since.elapsed();
+        if waited < SPINNER_DELAY {
+            ctx.request_repaint_after(SPINNER_DELAY - waited);
+        }
+        waited >= SPINNER_DELAY
     }
 
     /// On an idle frame, upload the tiles of the next image in the direction
@@ -1673,7 +1850,11 @@ impl Viewer {
         });
     }
 
-    fn paint_animation(&mut self, ui: &mut Ui, painter: &egui::Painter, path: &Path, frames: &Arc<Vec<crate::decode::AnimFrame>>, dest: Rect) {
+    /// Paint the current frame inside `dest`; returns its texture and rect.
+    fn paint_animation(&mut self, ui: &mut Ui, painter: &egui::Painter, path: &Path, frames: &Arc<Vec<crate::decode::AnimFrame>>, dest: Rect) -> Option<(egui::TextureHandle, Rect)> {
+        // Frames larger than the view are drawn well below their size: mipmap them.
+        let view_px = self.last_view_rect.size() * ui.ctx().pixels_per_point();
+        let opts = |img: &RgbaImage| anim_tex_options((img.width(), img.height()), view_px);
         let now = Instant::now();
         if self.anim.as_ref().map(|a| a.is_stale(path, frames.len())).unwrap_or(true) {
             let total: u64 = frames.iter().map(|f| f.image.width() as u64 * f.image.height() as u64).sum();
@@ -1689,35 +1870,32 @@ impl Viewer {
             a.frame = frame;
             a.next_at = next_at;
         }
-        let tex_id = if !a.frame_tex.is_empty() {
+        let tex = if !a.frame_tex.is_empty() {
             let i = a.frame;
-            a.frame_tex[i]
-                .get_or_insert_with(|| ui.ctx().load_texture(format!("anim:{}#{i}", path.display()), crate::ui::safe::color_image(ui.ctx(), &frames[i].image), egui::TextureOptions::LINEAR))
-                .id()
+            Some(a.frame_tex[i].get_or_insert_with(|| ui.ctx().load_texture(format!("anim:{}#{i}", path.display()), crate::ui::safe::color_image(ui.ctx(), &frames[i].image), opts(&frames[i].image))).clone())
         } else {
             if a.shown_frame != a.frame || a.tex.is_none() {
                 let ci = crate::ui::safe::color_image(ui.ctx(), &frames[a.frame].image);
+                let o = opts(&frames[a.frame].image);
                 match &mut a.tex {
-                    Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
-                    None => a.tex = Some(ui.ctx().load_texture("anim", ci, egui::TextureOptions::LINEAR)),
+                    Some(t) => t.set(ci, o),
+                    None => a.tex = Some(ui.ctx().load_texture("anim", ci, o)),
                 }
                 a.shown_frame = a.frame;
             }
-            a.tex.as_ref().map(|t| t.id()).unwrap_or_default()
+            a.tex.clone()
         };
-        {
-            let t = tex_id;
-            // Pages of a document can differ in size: fit each one inside `dest`.
-            let (fw, fh) = (frames[a.frame].image.width().max(1) as f32, frames[a.frame].image.height().max(1) as f32);
-            let k = (dest.width() / fw).min(dest.height() / fh);
-            let r = Rect::from_center_size(dest.center(), Vec2::new(fw * k, fh * k));
-            let mut mesh = egui::Mesh::with_texture(t);
-            mesh.add_rect_with_uv(r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-            painter.add(egui::Shape::mesh(mesh));
+        // Pages of a document can differ in size: fit each one inside `dest`.
+        let (fw, fh) = (frames[a.frame].image.width().max(1) as f32, frames[a.frame].image.height().max(1) as f32);
+        let k = (dest.width() / fw).min(dest.height() / fh);
+        let r = Rect::from_center_size(dest.center(), Vec2::new(fw * k, fh * k));
+        if let Some(t) = &tex {
+            paint_tex(painter, t.id(), r);
         }
         if a.playing {
             ui.ctx().request_repaint_after(a.next_at.saturating_duration_since(now));
         }
+        tex.map(|t| (t, r))
     }
 
     pub fn toggle_animation(&mut self) {
@@ -2888,6 +3066,31 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
 
 /// True when no text field has keyboard focus and no popup, menu or modal
 /// dialog is open, so Esc / Enter belong to the viewer's tool panels.
+/// How far the full-screen bar, caption and video controls slide as they fade.
+const OVERLAY_SLIDE: f32 = 8.0;
+
+/// Visibility (0..1) of an overlay that fades in over 150 ms and out over 250 ms.
+fn overlay_fade(ui: &Ui, id: &str, shown: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(ui.id().with(id), shown, if shown { 0.15 } else { 0.25 })
+}
+
+/// Draw a whole texture into `rect`.
+fn paint_tex(painter: &egui::Painter, tex: egui::TextureId, rect: Rect) {
+    let mut mesh = egui::Mesh::with_texture(tex);
+    mesh.add_rect_with_uv(rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Texture options for an animation frame of `size` pixels: mipmapped when
+/// it is larger than the view (`view_px`), so it does not alias when shrunk.
+fn anim_tex_options(size: (u32, u32), view_px: Vec2) -> egui::TextureOptions {
+    if size.0 as f32 > view_px.x || size.1 as f32 > view_px.y {
+        render::tex_options(false)
+    } else {
+        egui::TextureOptions::LINEAR
+    }
+}
+
 fn keyboard_free(ui: &Ui) -> bool {
     !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) && ui.ctx().memory(|m| m.top_modal_layer().is_none())
 }
@@ -3314,6 +3517,34 @@ fn _palette_unused(_: &Palette) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossfade_on_a_new_file_or_the_full_image() {
+        let (a, b) = (Path::new("Z:/a.jpg"), Path::new("Z:/b.jpg"));
+        // Another file, whatever was shown.
+        assert!(fade_wanted(a, true, b, true));
+        assert!(fade_wanted(a, false, b, false));
+        assert!(fade_wanted(a, true, b, false));
+        // The full image replacing the preview, but not the other way round
+        // or full to full (an edit, a zoom).
+        assert!(fade_wanted(a, false, a, true));
+        assert!(!fade_wanted(a, true, a, false));
+        assert!(!fade_wanted(a, true, a, true));
+        assert!(!fade_wanted(a, false, a, false));
+        // Eases out from 0 to 1 over the fade.
+        assert_eq!(fade_alpha(0.0), 0.0);
+        assert!(fade_alpha(FADE_SECS / 2.0) > 0.5);
+        assert_eq!(fade_alpha(FADE_SECS), 1.0);
+        assert_eq!(fade_alpha(1.0), 1.0);
+    }
+
+    #[test]
+    fn large_animation_frames_are_mipmapped() {
+        let view = Vec2::new(1920.0, 1080.0);
+        assert_eq!(anim_tex_options((640, 480), view), egui::TextureOptions::LINEAR);
+        assert_eq!(anim_tex_options((4000, 1000), view), render::tex_options(false));
+        assert_eq!(anim_tex_options((1000, 2000), view), render::tex_options(false));
+    }
 
     #[test]
     fn large_animation_state_is_not_rebuilt_every_frame() {
