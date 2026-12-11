@@ -17,6 +17,7 @@ mod shell;
 mod thumbs;
 mod ui;
 mod video;
+mod winpos;
 
 // UI-free modules live in the lumen-core crate; importing them at the crate
 // root keeps `crate::decode`, `crate::settings`, ... paths working.
@@ -39,7 +40,7 @@ fn main() -> eframe::Result {
 
     let initial: Option<PathBuf> = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
 
-    let settings = settings::Settings::load();
+    let mut settings = settings::Settings::load();
     devhook::mark("settings");
 
     // Single instance: if Lumen is already running, hand it the file and exit.
@@ -74,12 +75,16 @@ fn main() -> eframe::Result {
     // The last un-maximized size, within sane bounds (a corrupt value must not
     // open a 1x1 or 100,000-wide window).
     let size = settings.window_size.filter(|[w, h]| (640.0..=16384.0).contains(w) && (420.0..=16384.0).contains(h)).unwrap_or([1360.0, 860.0]);
+    // The last position, only while it is on a connected monitor. The app
+    // moves the window there on its first frame (and maximizes it after the
+    // move, so it fills that monitor); otherwise Windows places it.
+    settings.window_pos = winpos::restorable(settings.window_pos, &winpos::monitors());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lumen")
         .with_inner_size(size)
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true)
-        .with_maximized(settings.window_maximized);
+        .with_maximized(settings.window_maximized && settings.window_pos.is_none());
     if let Some(icon) = icon {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

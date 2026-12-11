@@ -162,6 +162,14 @@ fn inverse(t: Transform) -> Transform {
     }
 }
 
+/// A recent project as menus and the palette list it: "Round1 - D:\Tests".
+fn project_label(root: &Path) -> String {
+    match (root.file_name(), root.parent()) {
+        (Some(name), Some(parent)) => format!("{} - {}", name.to_string_lossy(), parent.display()),
+        _ => root.display().to_string(),
+    }
+}
+
 /// "1 file", "3 files".
 fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
@@ -303,8 +311,12 @@ pub struct App {
     compare: Option<crate::ui::compare::Compare>,
     /// The open camera comparison project.
     workbench: Option<crate::ui::workbench::WorkbenchUi>,
-    /// A project being opened (read, or found in its folder) on a worker.
-    opening_project: Option<Receiver<anyhow::Result<(crate::ui::workbench::WorkbenchUi, bool)>>>,
+    /// A project being opened (read, or found in its folder) or created on a
+    /// worker; `true` when it is being created.
+    opening_project: Option<Receiver<anyhow::Result<(crate::ui::workbench::Opened, bool)>>>,
+    /// Devices and scenes found in a folder without a project: asks before
+    /// the project file is written.
+    new_project: Option<lumen_core::workbench::Workspace>,
     /// The EXIF / Metadata window (viewer, compare and browser).
     meta_window: crate::ui::metadata_view::MetadataWindow,
     video: Option<crate::video::VideoMode>,
@@ -504,6 +516,7 @@ impl App {
             compare: None,
             workbench: None,
             opening_project: None,
+            new_project: None,
             meta_window: Default::default(),
             video: None,
             analysis: Default::default(),
@@ -593,7 +606,8 @@ impl App {
             app.core.toasts.info(msg);
         }
         crate::devhook::mark("renames");
-        app.viewer.show_info = app.core.settings.info_panel_on_start;
+        let panels = app.core.settings.start_panels();
+        (app.viewer.show_info, app.viewer.show_filmstrip, app.viewer.show_histogram) = (panels.info, panels.filmstrip, panels.histogram);
         match initial {
             Some(p) if p.is_file() => app.open_file(&p),
             Some(p) if p.is_dir() => app.navigate(p),
@@ -2500,10 +2514,18 @@ impl App {
         let p = self.core.pal;
         let mut done = false;
         let s = &mut self.core.settings;
+        // What Lumen is for: comparing camera devices sets defaults for it.
+        let devices_id = egui::Id::new("welcome-devices");
+        let mut devices = ctx.data(|d| d.get_temp::<bool>(devices_id)).unwrap_or(false);
         crate::ui::widgets::modal(ctx, egui::Id::new("welcome"), 460.0, |ui| {
             crate::ui::widgets::modal_title(ui, "Welcome to Lumen");
-            ui.label(RichText::new("Two choices to start with; both can be changed any time in Settings (Ctrl+,).").color(p.muted));
+            ui.label(RichText::new("A few choices to start with; all can be changed any time in Settings (Ctrl+,).").color(p.muted));
             ui.add_space(10.0);
+            ui.label(RichText::new("What brings you to Lumen?").strong());
+            crate::ui::widgets::radio_value(ui, &mut devices, false, "Browsing and sorting photos");
+            crate::ui::widgets::radio_value(ui, &mut devices, true, "Comparing camera devices")
+                .on_hover_text("Opens the viewer with the info panel and histogram, and shows crisp pixels when zoomed in. The Workbench (Tools) pairs each scene's captures from every device.");
+            ui.add_space(8.0);
             ui.label(RichText::new("Keyboard shortcuts").strong());
             let preset = Preset::from_id(&s.keymap_preset);
             for pr in Preset::ALL {
@@ -2527,8 +2549,17 @@ impl App {
                 ui.label(RichText::new("Tip: Ctrl+K finds any command by name.").color(p.muted).size(theme::text::SMALL));
             });
         });
+        ctx.data_mut(|d| d.insert_temp(devices_id, devices));
         if done {
             self.core.settings.first_run_done = true;
+            if devices {
+                let s = &mut self.core.settings;
+                s.smooth_zoom_in = false;
+                s.remember_viewer_panels = true;
+                s.viewer_panels = Some(crate::settings::ViewerPanels { info: true, filmstrip: false, histogram: true });
+                (self.viewer.show_info, self.viewer.show_histogram) = (true, true);
+                self.core.toasts.info("Open the folder with every device's captures, then Tools, Workbench");
+            }
             crate::ui::keymap::install(&self.core.settings);
             self.core.settings.save();
         }
@@ -2859,7 +2890,7 @@ impl App {
     /// eframe's clipboard shortcuts are off (so Ctrl+C / V / X reach the keymap);
     /// give text boxes their copy / cut / paste events back.
     fn clipboard_keys(&mut self, ctx: &egui::Context) {
-        if !ctx.egui_wants_keyboard_input() {
+        if !crate::ui::widgets::wants_keyboard(ctx) {
             return;
         }
         ctx.input_mut(|i| {
@@ -2900,6 +2931,7 @@ impl App {
             || self.pending_guard.is_some()
             || self.gps_confirm.is_some()
             || self.report_branding.is_some()
+            || self.new_project.is_some()
             || self.analysis.modal_open(&self.core)
     }
 
@@ -3032,7 +3064,7 @@ impl App {
         // egui drops the keyboard focus on Esc before this frame's widgets run:
         // Esc that only leaves a text field does nothing else.
         let left_field = self.was_editing && ctx.input(|i| i.key_pressed(Key::Escape));
-        let typing = ctx.egui_wants_keyboard_input() || left_field;
+        let typing = crate::ui::widgets::wants_keyboard(ctx) || left_field;
         // Esc closes the most recently opened floating window first.
         if !typing {
             if let Some(&w) = self.window_stack.last() {
@@ -3369,6 +3401,7 @@ impl App {
                 None => {}
             }
         }
+        self.new_project_dialog(ctx);
         if let Some(Confirm::Delete { files, permanent, dont_ask }) = &mut self.confirm {
             let permanent = *permanent;
             let what = if files.len() == 1 { format!("\"{}\"", crate::ui::viewer::file_name(&files[0])) } else { format!("{} items", files.len()) };
@@ -3749,6 +3782,17 @@ impl App {
                     }
                 }
             });
+            if !self.core.settings.recent_projects.is_empty() {
+                submenu(ui, I::FLASK, "Recent projects", |ui| {
+                    ui.set_min_width(240.0);
+                    for r in self.core.settings.recent_projects.clone() {
+                        if menu_item(ui, I::FLASK, &project_label(&r), "").on_hover_text(r.display().to_string()).clicked() {
+                            self.open_recent_project(r);
+                            ui.close();
+                        }
+                    }
+                });
+            }
             ui.separator();
             submenu(ui, I::PENCIL_SIMPLE, "Edit", |ui| {
                 for c in [Command::SelectAll, Command::SelectNone, Command::InvertSelection, Command::CutFiles, Command::CopyFiles, Command::PasteFiles, Command::CopyTo, Command::MoveTo, Command::Rename, Command::Delete, Command::NewFolder] {
@@ -3925,18 +3969,29 @@ impl App {
         }
     }
 
-    /// Open (or create) the project in `root` and show the workbench. The
-    /// files are read (and, for a new project, scanned) on a worker thread:
-    /// the folder can be large or on a slow share.
+    /// Open the project in `root` and show the workbench; a folder without
+    /// one is scanned for devices and scenes and the user asked before a
+    /// project is created (`new_project`). The files are read (and scanned)
+    /// on a worker thread: the folder can be large or on a slow share.
     fn open_project(&mut self, root: &Path) {
+        let root = root.to_path_buf();
+        self.project_job(false, move |ctx| crate::ui::workbench::WorkbenchUi::open(&root, ctx));
+    }
+
+    /// Write the project found in a folder and open it, with Setup showing.
+    fn create_project(&mut self, ws: lumen_core::workbench::Workspace) {
+        self.project_job(true, move |ctx| crate::ui::workbench::WorkbenchUi::create(ws, ctx).map(|w| crate::ui::workbench::Opened::Project(Box::new(w))));
+    }
+
+    fn project_job(&mut self, create: bool, job: impl FnOnce(&egui::Context) -> anyhow::Result<crate::ui::workbench::Opened> + Send + 'static) {
         if let Some(w) = &mut self.workbench {
             w.save_soon();
         }
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let (root, ctx) = (root.to_path_buf(), self.core.ctx.clone());
+        let ctx = self.core.ctx.clone();
         let spawned = std::thread::Builder::new().name("lumen-open-project".into()).spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::ui::workbench::WorkbenchUi::open(&root, &ctx)));
-            let _ = tx.send(res.unwrap_or_else(|_| Err(anyhow::anyhow!("the project could not be read"))));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&ctx)));
+            let _ = tx.send(res.unwrap_or_else(|_| Err(anyhow::anyhow!("the project could not be read"))).map(|o| (o, create)));
             ctx.request_repaint();
         });
         match spawned {
@@ -3945,22 +4000,59 @@ impl App {
         }
     }
 
-    /// The project `open_project` started is read.
-    fn project_opened(&mut self, res: anyhow::Result<(crate::ui::workbench::WorkbenchUi, bool)>) {
+    /// The project `open_project` or `create_project` started is read.
+    fn project_opened(&mut self, res: anyhow::Result<(crate::ui::workbench::Opened, bool)>) {
+        use crate::ui::workbench::Opened;
         match res {
-            Ok((w, created)) => {
+            Ok((Opened::Found(ws), _)) => self.new_project = Some(ws),
+            Ok((Opened::Project(w), created)) => {
                 if created {
-                    let p = &w.ws.project;
-                    self.core.toasts.success(format!("Found {} devices and {} scenes ({}). Saved as {}.", p.devices.len(), p.scenes.len(), p.detected_by, lumen_core::workbench::PROJECT_FILE));
+                    self.core.toasts.success(format!("Saved as {}. Check the devices in Setup.", lumen_core::workbench::PROJECT_FILE));
                 }
+                self.core.settings.push_recent_project(&w.ws.root);
                 // The old project saves what is left on a worker (dropping it saves).
-                if let Some(old) = self.workbench.replace(w) {
+                if let Some(old) = self.workbench.replace(*w) {
                     let _ = std::thread::Builder::new().name("lumen-wb-close".into()).spawn(move || drop(old));
                 }
                 self.compare = None;
                 self.mode = Mode::Workbench;
             }
             Err(e) => self.core.toasts.error(format!("Could not open the project: {e:#}")),
+        }
+    }
+
+    /// Open a project from the recent list (menu, palette); one that is gone
+    /// leaves the list.
+    fn open_recent_project(&mut self, root: PathBuf) {
+        if root.join(lumen_core::workbench::PROJECT_FILE).is_file() {
+            self.open_project(&root);
+        } else {
+            self.core.settings.recent_projects.retain(|p| *p != root);
+            self.core.toasts.info(format!("The project in {} is no longer there", root.display()));
+        }
+    }
+
+    /// "Create project here?" for the devices and scenes found in a folder.
+    fn new_project_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ws) = &self.new_project else { return };
+        let p = &ws.project;
+        let folder = ws.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| ws.root.display().to_string());
+        let body = format!(
+            "Found {} and {} in {folder} ({}). Create a project here?\n\nLumen saves {} in this folder and opens Setup to check the devices.",
+            count(p.devices.len(), "device"),
+            count(p.scenes.len(), "scene"),
+            p.detected_by,
+            lumen_core::workbench::PROJECT_FILE
+        );
+        let pal = self.core.pal;
+        match widgets::show_confirm(ctx, "Create a project?", &body, "Create", false, &pal) {
+            Some(true) => {
+                if let Some(ws) = self.new_project.take() {
+                    self.create_project(ws);
+                }
+            }
+            Some(false) => self.new_project = None,
+            None => {}
         }
     }
 
@@ -4217,6 +4309,9 @@ impl eframe::App for App {
         }
         if let Some(cpu) = frame.info().cpu_usage {
             crate::devhook::prof_ms("frame_cpu", cpu as f64 * 1000.0);
+        }
+        if self.startup_frames == 0 {
+            self.restore_window_pos(&ctx);
         }
         if self.startup_frames < 2 {
             self.startup_frames += 1;
@@ -4615,8 +4710,16 @@ impl eframe::App for App {
         // Compare's own commands are offered in Compare only.
         let in_compare = self.mode == Mode::Compare;
         let available = |c: Command| -> bool { in_compare || !Command::COMPARE.contains(&c) };
-        if let Some(c) = self.palette.show(&ctx, &p, &available) {
-            self.run(c);
+        // Recent projects are offered too ("Open project: Round1 - D:\Tests").
+        let projects: Vec<String> = if self.palette.open { self.core.settings.recent_projects.iter().map(|r| format!("Open project: {}", project_label(r))).collect() } else { Vec::new() };
+        match self.palette.show(&ctx, &p, &available, &projects) {
+            Some(crate::ui::palette::Pick::Command(c)) => self.run(c),
+            Some(crate::ui::palette::Pick::Extra(i)) => {
+                if let Some(r) = self.core.settings.recent_projects.get(i).cloned() {
+                    self.open_recent_project(r);
+                }
+            }
+            None => {}
         }
         self.file_job_progress(&ctx, &p);
         // Above the status bar in the browser; above the floating bottom bar (and
@@ -4787,6 +4890,7 @@ impl App {
     /// for a check interval, so a slider drag is one write), so a crash or
     /// a killed process does not lose what was set.
     fn autosave_settings(&mut self) {
+        self.note_window_state();
         let Ok(now) = serde_json::to_string(&self.core.settings) else { return };
         if self.settings_saved.is_empty() {
             // First check: this is what was loaded.
@@ -4798,6 +4902,43 @@ impl App {
         self.settings_seen = now;
     }
 
+    /// Move the window to where it was last closed (`main` kept the position
+    /// only if it is on a connected monitor), then maximize it there.
+    fn restore_window_pos(&self, ctx: &egui::Context) {
+        let Some([x, y]) = self.core.settings.window_pos else { return };
+        let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0) * ctx.zoom_factor();
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x as f32 / ppp, y as f32 / ppp)));
+        if self.core.settings.window_maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+    }
+
+    /// Note the viewer's panels and the window's place (saved with the
+    /// settings, and on exit).
+    fn note_window_state(&mut self) {
+        let s = &mut self.core.settings;
+        if s.remember_viewer_panels {
+            let v = &self.viewer;
+            let now = crate::settings::ViewerPanels { info: v.show_info, filmstrip: v.show_filmstrip, histogram: v.show_histogram };
+            if s.viewer_panels != Some(now) {
+                s.viewer_panels = Some(now);
+            }
+        }
+        let (maximized, full, minimized, outer, native) =
+            self.core.ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false), i.viewport().minimized.unwrap_or(false), i.viewport().outer_rect, i.viewport().native_pixels_per_point));
+        // Full screen keeps the place it had before; minimized has none.
+        let (Some(r), Some(native)) = (outer, native) else { return };
+        if full || minimized || self.startup_frames < 2 {
+            return;
+        }
+        let ppp = native * self.core.ctx.zoom_factor();
+        let px = |p: egui::Pos2| [(p.x * ppp).round() as i32, (p.y * ppp).round() as i32];
+        let pos = if maximized { crate::winpos::for_maximized(s.window_pos, px(r.center()), &crate::winpos::monitors()) } else { Some(px(r.min)) };
+        if pos.is_some() && s.window_pos != pos {
+            s.window_pos = pos;
+        }
+    }
+
     fn persist(&mut self) {
         let (maximized, full, inner) = self.core.ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false), i.viewport().inner_rect));
         self.core.settings.window_maximized = maximized;
@@ -4806,6 +4947,7 @@ impl App {
                 self.core.settings.window_size = Some([r.width().round(), r.height().round()]);
             }
         }
+        self.note_window_state();
         // On exit: written on this thread, after any background save, so nothing is lost.
         self.core.settings.save_now();
         self.core.tags.save_if_dirty();

@@ -40,6 +40,8 @@ struct Listing {
     /// "Include subfolders" stopped at its limit.
     cut: bool,
     done: bool,
+    /// The folder holds a camera comparison project: its devices and scenes.
+    project: Option<(usize, usize)>,
 }
 
 /// Look up a typed address on a thread: the path as spelled on disk, and
@@ -77,6 +79,9 @@ pub fn sidebar_range(ctx: &egui::Context) -> std::ops::RangeInclusive<f32> {
 
 pub struct Browser {
     pub folder: PathBuf,
+    /// The folder is a camera comparison project: its devices and scenes
+    /// (the bar above the grid offers the Workbench).
+    project: Option<(usize, usize)>,
     pub entries: Vec<Entry>,
     /// Display order: indices into `entries` after filtering and sorting.
     pub items: Vec<usize>,
@@ -202,6 +207,7 @@ impl Browser {
     pub fn new(folder: PathBuf) -> Self {
         Browser {
             folder,
+            project: None,
             entries: Vec::new(),
             items: Vec::new(),
             selected: HashSet::new(),
@@ -260,6 +266,7 @@ impl Browser {
         self.listing_shown = false;
         self.partial.clear();
         if folder != self.folder {
+            self.project = None;
             self.selected.clear();
             self.pending_selection = None;
             self.focus = None;
@@ -287,13 +294,14 @@ impl Browser {
             } else {
                 // Batches as they are found; the listing stops once nobody waits for it.
                 let res = catalog::list_folder_batched(&real, show_hidden, catalog::LIST_BATCH, catalog::LIST_BATCH_TIME, |v| {
-                    let sent = tx.send(Listing { folder: folder.clone(), real: real.clone(), res: Ok(v), mtime, cut: false, done: false }).is_ok();
+                    let sent = tx.send(Listing { folder: folder.clone(), real: real.clone(), res: Ok(v), mtime, cut: false, done: false, project: None }).is_ok();
                     c.request_repaint();
                     sent
                 });
                 (res.map(|()| Vec::new()), false)
             };
-            let _ = tx.send(Listing { folder, real, res, mtime, cut, done: true });
+            let project = lumen_core::workbench::Workspace::load(&real).ok().map(|w| (w.project.devices.len(), w.project.scenes.len()));
+            let _ = tx.send(Listing { folder, real, res, mtime, cut, done: true, project });
             c.request_repaint();
         });
         self.list_rx = Some(rx);
@@ -550,12 +558,17 @@ impl Browser {
         let mut end: Option<(Option<SystemTime>, bool, Option<std::io::Error>)> = None;
         // The folder as spelled on disk (a typed "c:\photos" is "C:\Photos").
         let mut real_name = None;
-        while let Ok(Listing { folder, real, res, mtime, cut, done }) = rx.try_recv() {
+        // A camera comparison project in the folder (sent with the last batch).
+        let mut project = None;
+        while let Ok(Listing { folder, real, res, mtime, cut, done, project: proj }) = rx.try_recv() {
             if folder != self.folder {
                 continue;
             }
             if real != folder {
                 real_name = Some(real);
+            }
+            if done {
+                project = proj;
             }
             any = true;
             match res {
@@ -611,6 +624,7 @@ impl Browser {
             self.folder = real;
             self.tree.reveal(&self.folder.clone());
         }
+        self.project = project;
         self.loading = false;
         self.dir_mtime = mtime;
         self.truncated = cut;
@@ -825,7 +839,7 @@ impl Browser {
                 }
             }
             // Tools: batch work on the folder or the selection, and video mode.
-            let tools = tool_button(ui, I::WRENCH, if tools_label { "Tools" } else { "" }, true).on_hover_text("Batch tools and video mode");
+            let tools = tool_button(ui, I::WRENCH, if tools_label { "Tools" } else { "" }, true).on_hover_text("Workbench, batch tools and video mode");
             egui::Popup::menu(&tools).show(|ui| {
                 ui.set_min_width(250.0);
                 let mut item = |ui: &mut Ui, cmd: Command, label: &str| {
@@ -843,6 +857,9 @@ impl Browser {
                     }
                     ui.separator();
                 }
+                item(ui, Command::Workbench, "Workbench: compare devices...");
+                item(ui, Command::OpenProject, "Open project...");
+                ui.separator();
                 item(ui, Command::BatchConvert, "Batch convert / resize...");
                 item(ui, Command::BatchRename, "Batch rename...");
                 item(ui, Command::ContactSheet, "Contact sheet...");
@@ -1123,7 +1140,7 @@ impl Browser {
             self.tree.focused = true;
         }
         let ctx = ui.ctx().clone();
-        let shown = self.tree_focused() && !ctx.egui_wants_keyboard_input();
+        let shown = self.tree_focused() && !widgets::wants_keyboard(&ctx);
         let keys = shown && !self.suppress_keys && !egui::Popup::is_any_open(&ctx);
         let tree_action = self.tree.ui(&mut tree_ui, &self.folder.clone(), &favs, &p, shown, keys);
         self.drop_zones.append(&mut self.tree.drop_zones);
@@ -1238,6 +1255,9 @@ impl Browser {
                 ui.label(RichText::new(format!("{}  {err}", I::WARNING)).color(p.danger));
             });
             return;
+        }
+        if let Some((devices, scenes)) = self.project {
+            project_bar(ui, devices, scenes, &p, ev);
         }
         // Files dragged in from another program: Ctrl or Shift over the empty
         // area copies or moves them into this folder (the app decides; the
@@ -1388,6 +1408,10 @@ impl Browser {
                         let (rect, resp) = ui.allocate_exact_size(cell, Sense::click_and_drag());
                         let selected = self.selected.contains(&entry.path);
                         let focused = self.focus == Some(i);
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, cell_label(entry, (!entry.is_folder()).then(|| core.tags.get(&entry.path)))));
+                        if focused && !self.tree_focused() {
+                            widgets::list_focus(ui, &resp);
+                        }
                         self.paint_cell(ui, core, entry, rect, ts, pad, captions, selected, focused, sole, resp.hovered() && pointer_here, self.is_cut(&entry.path), &p);
                         let mut drop_here = entry.is_folder() && resp.dnd_hover_payload::<DragFiles>().is_some();
                         if let (Some(h), true) = (&os, entry.is_folder()) {
@@ -2159,7 +2183,7 @@ impl Browser {
 
     fn keyboard(&mut self, ui: &mut Ui, _core: &mut Core, ev: &mut Vec<BrowserEvent>) {
         // The folder tree (F6) or a text field has the keyboard.
-        if self.suppress_keys || ui.ctx().egui_wants_keyboard_input() || self.items.is_empty() || self.tree_focused() {
+        if self.suppress_keys || widgets::wants_keyboard(ui.ctx()) || self.items.is_empty() || self.tree_focused() {
             return;
         }
         let cols = self.current_cols(ui, _core);
@@ -2369,6 +2393,44 @@ fn count_text(files: usize, folders: usize, total_files: usize, filtered: bool) 
 
 /// True when a mouse button went down inside `rect` this frame, on `ui`'s own
 /// layer (not on a window or menu above it).
+/// "This folder is a Lumen project (3 devices, 24 scenes). [Open Workbench]"
+fn project_bar(ui: &mut Ui, devices: usize, scenes: usize, p: &Palette, ev: &mut Vec<BrowserEvent>) {
+    let plural = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+    egui::Frame::new().fill(p.selected_bg).corner_radius(CornerRadius::same(radius::CARD)).inner_margin(egui::Margin::symmetric(10, 5)).outer_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 4 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(I::FLASK).size(size::ICON).color(p.accent));
+            ui.label(RichText::new(format!("This folder is a Lumen project ({}, {}).", plural(devices, "device"), plural(scenes, "scene"))).color(p.text));
+            if ui.button("Open Workbench").on_hover_text(super::tips::command_tip(Command::Workbench)).clicked() {
+                ev.push(BrowserEvent::Command(Command::Workbench));
+            }
+        });
+    });
+}
+
+/// What a screen reader says for a grid cell: "IMG_0012.jpg, 3 stars,
+/// flagged, Red label", or "Holiday, folder".
+fn cell_label(entry: &Entry, tag: Option<crate::tags::Tag>) -> String {
+    let mut s = entry.name.clone();
+    if entry.is_folder() {
+        s += ", folder";
+    }
+    if let Some(t) = tag {
+        match t.rating {
+            0 => {}
+            1 => s += ", 1 star",
+            n => s += &format!(", {n} stars"),
+        }
+        if t.flagged {
+            s += ", flagged";
+        }
+        if let Some(l) = crate::tags::LABEL_NAMES.get(t.label as usize).filter(|_| t.label > 0) {
+            s += &format!(", {l} label");
+        }
+    }
+    s
+}
+
 fn pressed_in(ui: &Ui, rect: Rect) -> bool {
     ui.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| rect.contains(p))) && super::pointer_on_layer(ui)
 }
@@ -2439,6 +2501,17 @@ mod selection_tests {
 
     fn reference(entries: &[Entry], selected: &HashSet<PathBuf>) -> (usize, u64) {
         entries.iter().filter(|e| selected.contains(&e.path)).fold((0usize, 0u64), |(n, b), e| (n + 1, b + e.size))
+    }
+
+    #[test]
+    fn cell_labels_for_screen_readers() {
+        let e = entries(1);
+        assert_eq!(cell_label(&e[0], None), "IMG_00000.jpg");
+        assert_eq!(cell_label(&e[0], Some(crate::tags::Tag::default())), "IMG_00000.jpg");
+        assert_eq!(cell_label(&e[0], Some(crate::tags::Tag { rating: 3, flagged: true, label: 1 })), "IMG_00000.jpg, 3 stars, flagged, Red label");
+        assert_eq!(cell_label(&e[0], Some(crate::tags::Tag { rating: 1, flagged: false, label: 0 })), "IMG_00000.jpg, 1 star");
+        let folder = Entry { name: "Holiday".into(), ext: String::new(), path: PathBuf::from(r"C:\Holiday"), kind: EntryKind::Folder, size: 0, modified: None, created: None, hidden: false };
+        assert_eq!(cell_label(&folder, None), "Holiday, folder");
     }
 
     #[test]

@@ -1,0 +1,31 @@
+# Starting the Workbench in a folder without a project asks first: Cancel
+# writes nothing, Create saves the project and opens Setup (Esc closes it).
+# Back in the browser the folder shows the project bar, and the palette
+# lists the project under Recent projects. Runs before 13-workbench, which
+# then opens the project this one created.
+open {media}\RoundA
+wait 2500
+run Workbench
+wait 4000
+shot confirm.png
+key Escape
+wait 1000
+shot cancelled.png
+run Workbench
+wait 4000
+key Enter
+wait 4000
+shot setup.png
+key Escape
+wait 1000
+shot setup_closed.png
+key Escape
+wait 3000
+shot browser_bar.png
+run CommandPalette
+wait 500
+type project
+wait 500
+shot palette_projects.png
+key Escape
+wait 500

@@ -74,11 +74,19 @@ pub fn fuzzy_positions(hay: &str, needle: &str) -> Vec<usize> {
     out
 }
 
-/// One row of the list: a group heading or a command.
+/// What was picked in the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Command(Command),
+    /// One of the extra rows given to [`CommandPalette::show`] (by index).
+    Extra(usize),
+}
+
+/// One row of the list: a group heading, a command or an extra row.
 #[derive(Clone, Copy)]
 enum Row {
     Header(&'static str),
-    Item(Command),
+    Item(Pick),
 }
 
 impl CommandPalette {
@@ -90,8 +98,10 @@ impl CommandPalette {
     }
 
     /// Draw the palette (scrim, 600 pt panel 18% from the top, search field, rows with
-    /// keycap shortcuts). Returns the command to run. Esc or a click outside closes it.
-    pub fn show(&mut self, ctx: &egui::Context, p: &Palette, available: &dyn Fn(Command) -> bool) -> Option<Command> {
+    /// keycap shortcuts). `extras` are more rows after the commands (recent
+    /// projects), found by the same search. Returns what to run. Esc or a
+    /// click outside closes it.
+    pub fn show(&mut self, ctx: &egui::Context, p: &Palette, available: &dyn Fn(Command) -> bool, extras: &[String]) -> Option<Pick> {
         use super::theme::{radius, size, text};
         use egui::{Color32, CornerRadius, FontId, Margin, Stroke};
         if !self.open {
@@ -99,22 +109,31 @@ impl CommandPalette {
         }
         let mut picked = None;
         let all: Vec<Command> = Command::palette().into_iter().filter(|c| available(*c)).collect();
-        let mut items: Vec<(Command, i32)> = all.iter().filter_map(|c| fuzzy_score(&c.label(), &self.query).map(|s| (*c, s))).collect();
+        let mut items: Vec<(Pick, i32)> = all.iter().filter_map(|c| fuzzy_score(&c.label(), &self.query).map(|s| (Pick::Command(*c), s))).collect();
+        let found_extras: Vec<(Pick, i32)> = extras.iter().enumerate().filter_map(|(i, l)| fuzzy_score(l, &self.query).map(|s| (Pick::Extra(i), s))).collect();
         items.sort_by(|a, b| b.1.cmp(&a.1));
         // With an empty query the recent commands come first, under their own heading.
         let mut rows: Vec<Row> = Vec::new();
         if self.query.trim().is_empty() {
-            let recent: Vec<Command> = self.recent.iter().copied().filter(|c| all.contains(c)).take(5).collect();
+            let recent: Vec<Pick> = self.recent.iter().copied().filter(|c| all.contains(c)).take(5).map(Pick::Command).collect();
             if !recent.is_empty() {
                 rows.push(Row::Header("Recent"));
                 rows.extend(recent.iter().map(|c| Row::Item(*c)));
+            }
+            if !found_extras.is_empty() {
+                rows.push(Row::Header("Recent projects"));
+                rows.extend(found_extras.iter().map(|(c, _)| Row::Item(*c)));
+            }
+            if !recent.is_empty() || !found_extras.is_empty() {
                 rows.push(Row::Header("All commands"));
             }
             rows.extend(items.iter().filter(|(c, _)| !recent.contains(c)).map(|(c, _)| Row::Item(*c)));
         } else {
+            items.extend(found_extras);
+            items.sort_by(|a, b| b.1.cmp(&a.1));
             rows.extend(items.iter().map(|(c, _)| Row::Item(*c)));
         }
-        let commands: Vec<Command> = rows.iter().filter_map(|r| if let Row::Item(c) = r { Some(*c) } else { None }).collect();
+        let commands: Vec<Pick> = rows.iter().filter_map(|r| if let Row::Item(c) = r { Some(*c) } else { None }).collect();
         if self.selected >= commands.len() {
             self.selected = commands.len().saturating_sub(1);
         }
@@ -176,10 +195,13 @@ impl CommandPalette {
                                 ui.painter().rect_filled(rect, CornerRadius::same(radius::CONTROL), if sel { p.selected_bg } else { p.hover });
                             }
                             let painter = ui.painter();
-                            painter.text(rect.left_center() + Vec2::new(16.0, 0.0), Align2::CENTER_CENTER, c.icon(), FontId::proportional(size::ICON), if sel { p.accent_text } else { p.muted });
-                            let keys_w = super::widgets::paint_shortcut_keys(painter, p, rect.right_center() - Vec2::new(16.0, 0.0), &c.shortcut());
+                            let (icon, shortcut, label) = match c {
+                                Pick::Command(c) => (c.icon(), c.shortcut(), c.label()),
+                                Pick::Extra(i) => (super::icons::FLASK, String::new(), extras[*i].clone()),
+                            };
+                            painter.text(rect.left_center() + Vec2::new(16.0, 0.0), Align2::CENTER_CENTER, icon, FontId::proportional(size::ICON), if sel { p.accent_text } else { p.muted });
+                            let keys_w = super::widgets::paint_shortcut_keys(painter, p, rect.right_center() - Vec2::new(16.0, 0.0), &shortcut);
                             // The label, with the characters that match the query in the accent color.
-                            let label = c.label();
                             let hits = fuzzy_positions(&label, &self.query);
                             let mut job = egui::text::LayoutJob::default();
                             for (ci, ch) in label.chars().enumerate() {
@@ -214,11 +236,13 @@ impl CommandPalette {
         if modal.should_close() {
             self.open = false;
         }
-        if let Some(c) = picked {
+        if let Some(pick) = picked {
             self.open = false;
-            self.recent.retain(|r| *r != c);
-            self.recent.insert(0, c);
-            self.recent.truncate(8);
+            if let Pick::Command(c) = pick {
+                self.recent.retain(|r| *r != c);
+                self.recent.insert(0, c);
+                self.recent.truncate(8);
+            }
         }
         picked
     }

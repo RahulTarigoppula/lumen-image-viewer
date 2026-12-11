@@ -355,9 +355,15 @@ pub struct Settings {
     pub show_preview_pane: bool,
     /// Viewer: the Info panel is open when Lumen starts. Settings files from
     /// before 2.2 call it `show_info_overlay` (it also showed the caption in
-    /// full screen then).
+    /// full screen then). Since 2.3 only read while `viewer_panels` was never
+    /// saved; see [`Settings::start_panels`].
     #[serde(alias = "show_info_overlay")]
     pub info_panel_on_start: bool,
+    /// Viewer: open the info panel, filmstrip and histogram as they were when
+    /// Lumen last closed.
+    pub remember_viewer_panels: bool,
+    /// The viewer's panels when Lumen last closed (`None` until first saved).
+    pub viewer_panels: Option<ViewerPanels>,
     /// Viewer: the caption (position, name, size, zoom, rating, flag, label)
     /// shows in full screen too. In a window it always shows.
     pub fullscreen_caption: bool,
@@ -369,11 +375,15 @@ pub struct Settings {
     /// Videos in the viewer: where they open, volume and repeat.
     pub video: VideoSettings,
     pub window_maximized: bool,
-    /// Size of the window when it was last closed un-maximized (points). The
-    /// position is left to Windows, so a window never opens on a monitor that
-    /// is gone or at a different scale.
+    /// Size of the window when it was last closed un-maximized (points).
     pub window_size: Option<[f32; 2]>,
+    /// Top-left corner of the window when it was last closed (un-maximized,
+    /// or of the monitor it was maximized on), in screen pixels. Used only
+    /// while it is still on a connected monitor.
+    pub window_pos: Option<[i32; 2]>,
     pub first_run_done: bool,
+    /// Camera comparison projects opened lately (their folders), most recent first.
+    pub recent_projects: Vec<PathBuf>,
     pub copy_move_targets: Vec<PathBuf>,
     pub external_editors: Vec<ExternalEditor>,
     /// Hand files opened from Explorer to the already running Lumen window
@@ -402,6 +412,18 @@ pub struct Settings {
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub ai: serde_json::Value,
 }
+
+/// Which viewer panels are open (remembered between runs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewerPanels {
+    pub info: bool,
+    pub filmstrip: bool,
+    pub histogram: bool,
+}
+
+/// How many recent projects are kept.
+pub const RECENT_PROJECTS: usize = 5;
 
 /// "In `mode`, `command` uses exactly `keys`" (empty = unbound). Plain strings so a
 /// renamed command or unknown key never makes the whole settings file unreadable.
@@ -485,6 +507,8 @@ impl Default for Settings {
             preview_height: 260.0,
             show_preview_pane: true,
             info_panel_on_start: false,
+            remember_viewer_panels: true,
+            viewer_panels: None,
             fullscreen_caption: true,
             caption_exif: ShowWhen::FullScreen,
             caption_fields: CaptionFields::default(),
@@ -492,7 +516,9 @@ impl Default for Settings {
             video: VideoSettings::default(),
             window_maximized: true,
             window_size: None,
+            window_pos: None,
             first_run_done: false,
+            recent_projects: Vec::new(),
             copy_move_targets: Vec::new(),
             external_editors: Vec::new(),
             reuse_window: true,
@@ -629,6 +655,23 @@ impl Settings {
         self.smooth_zoom_in = m != SharpPixels::Everywhere;
     }
 
+    /// The viewer panels to open at start: the last ones while they are
+    /// remembered (a file from before 2.3: the info panel as "on start" said),
+    /// otherwise none.
+    pub fn start_panels(&self) -> ViewerPanels {
+        if !self.remember_viewer_panels {
+            return ViewerPanels::default();
+        }
+        self.viewer_panels.unwrap_or(ViewerPanels { info: self.info_panel_on_start, ..ViewerPanels::default() })
+    }
+
+    /// Note a project folder as the most recent one.
+    pub fn push_recent_project(&mut self, root: &std::path::Path) {
+        self.recent_projects.retain(|p| p != root);
+        self.recent_projects.insert(0, root.to_path_buf());
+        self.recent_projects.truncate(RECENT_PROJECTS);
+    }
+
     pub fn push_recent(&mut self, folder: &std::path::Path) {
         self.recent_folders.retain(|p| p != folder);
         self.recent_folders.insert(0, folder.to_path_buf());
@@ -675,6 +718,35 @@ mod tests {
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(back.info_panel_on_start && !back.fullscreen_caption);
         assert_eq!(back.caption_exif, ShowWhen::Always);
+    }
+
+    #[test]
+    fn viewer_panels_are_remembered_and_migrate() {
+        // Before 2.3: only the info panel had an "on start" switch.
+        let s: Settings = serde_json::from_str(r#"{"info_panel_on_start": true}"#).unwrap();
+        assert!(s.remember_viewer_panels);
+        assert_eq!(s.start_panels(), ViewerPanels { info: true, filmstrip: false, histogram: false });
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.start_panels(), ViewerPanels::default());
+        // Saved panels win; off starts with none.
+        let mut s = Settings { info_panel_on_start: true, viewer_panels: Some(ViewerPanels { info: false, filmstrip: true, histogram: true }), ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.start_panels(), ViewerPanels { info: false, filmstrip: true, histogram: true });
+        s.remember_viewer_panels = false;
+        assert_eq!(s.start_panels(), ViewerPanels::default());
+    }
+
+    #[test]
+    fn recent_projects_keep_five_newest_first() {
+        let mut s = Settings::default();
+        for i in 0..7 {
+            s.push_recent_project(Path::new(&format!("C:/p{i}")));
+        }
+        s.push_recent_project(Path::new("C:/p4"));
+        let names: Vec<String> = s.recent_projects.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(names, ["C:/p4", "C:/p6", "C:/p5", "C:/p3", "C:/p2"]);
+        let s: Settings = serde_json::from_str(r#"{"window_pos": [-1900, 40]}"#).unwrap();
+        assert_eq!(s.window_pos, Some([-1900, 40]));
     }
 
     #[test]
