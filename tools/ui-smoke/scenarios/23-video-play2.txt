@@ -1,0 +1,24 @@
+# Two 1080p60 videos playing side by side (issue #54). `state` records
+# per video: frames presented, skipped (late) and late, the frame timing
+# jitter and the decoder's per-frame cost. CI renders in software, so the
+# numbers are pessimistic: compare them between runs.
+@needs video
+@timeout 90
+open {media}\Video60
+wait 2500
+run SelectAll
+run OpenVideoMode
+wait 4000
+shot paused.png
+run PlayPause
+wait 3500
+shot playing-fit.png
+state
+run ZoomActual
+wait 3500
+shot playing-100.png
+state
+run PlayPause
+wait 1500
+shot paused-after.png
+state

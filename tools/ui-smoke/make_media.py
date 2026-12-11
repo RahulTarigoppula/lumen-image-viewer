@@ -21,6 +21,7 @@ Layout (like a camera test project):
     Raw/camera_01.nef ...                          TIFF RAW files holding only embedded JPEGs
     Big/tile_0000.jpg ... tile_1199.jpg            a big folder (listed in batches)
     Video/clip_DeviceX.mp4, clip_DeviceY.mp4       only when an ffmpeg binary is found
+    Video60/play_A.mp4, play_B.mp4                 two 1080p60 clips (A with sound) for playback timing
 
 Needs Pillow and numpy. Videos use `ffmpeg` from PATH, or the binary shipped
 with the `imageio-ffmpeg` pip package; without either they are skipped.
@@ -611,7 +612,27 @@ def make_videos(out):
         else:
             print(f"make_media: could not encode {name}")
             return False
+    make_playback_videos(ff, out)
     return True
+
+
+def make_playback_videos(ff, out):
+    """Video60/: two 1080p60 clips for measuring two-video playback (the
+    first with a sound track). Optional: other scenarios do not need them."""
+    vdir = os.path.join(out, "Video60")
+    os.makedirs(vdir, exist_ok=True)
+    src = "testsrc2=size=1920x1080:rate=60:duration=8"
+    for name, vf, sound in (("play_A.mp4", "null", True), ("play_B.mp4", "hue=h=40,noise=alls=6:allf=t", False)):
+        dst = os.path.join(vdir, name)
+        audio_in = ["-f", "lavfi", "-i", "sine=frequency=440:duration=8"] if sound else []
+        audio_out = ["-c:a", "aac", "-b:a", "96k", "-shortest"] if sound else ["-an"]
+        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", src] + audio_in + ["-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "60"] + audio_out + [dst]
+        r = subprocess.run(cmd)
+        if r.returncode != 0 and sound:
+            # No AAC encoder: picture only.
+            r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", src, "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "60", "-an", dst])
+        if r.returncode != 0:
+            print(f"make_media: could not encode {name}")
 
 
 def main():

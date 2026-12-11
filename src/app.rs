@@ -4875,6 +4875,9 @@ impl App {
                     if self.viewer.showing_video() {
                         self.dev.write_state(&format!("viewer video: {}", self.viewer.video_state()));
                     }
+                    if let (Some(v), Mode::Video) = (&self.video, self.mode) {
+                        self.dev.write_state(&format!("video: {}", v.state_text()));
+                    }
                     if let Some(s) = &self.slideshow {
                         self.dev.write_state(&format!("slideshow: {}", s.state_text()));
                     }

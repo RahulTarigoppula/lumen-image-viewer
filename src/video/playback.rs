@@ -180,6 +180,114 @@ impl PlayClock {
     }
 }
 
+/// How many frames to take from the front of a playback queue (pts in
+/// order) at clock time `target`: up to the newest one due, a frame being due
+/// half a frame (`half`) before its time. All but the last of them are
+/// skipped (late). 0: the frame on screen stays.
+pub fn frames_due(queue: impl IntoIterator<Item = f64>, target: f64, half: f64) -> usize {
+    queue.into_iter().take_while(|p| *p <= target + half).count()
+}
+
+/// Playback counters of one video (the dev hook's `state` shows them):
+/// frames shown, frames skipped because they came too late, times the
+/// picture was late because the decoder had no frame ready, and how evenly
+/// frames reached the screen.
+#[derive(Clone, Debug, Default)]
+pub struct PlayStats {
+    pub presented: u64,
+    pub skipped: u64,
+    pub late: u64,
+    /// Frame changes timed against the one before.
+    intervals: u64,
+    /// Sum of squared timing errors of those changes, in ms^2.
+    err_sq_ms: f64,
+    /// Largest timing error, in ms.
+    pub max_err_ms: f64,
+    /// Decode and conversion time of received frames, in ms.
+    decode_ms: f64,
+    convert_ms: f64,
+    received: u64,
+    /// Time the UI thread spent handing frames to the GPU, in ms.
+    upload_ms: f64,
+    uploads: u64,
+    /// The last frame shown during this run: (when, pts).
+    last: Option<(Instant, f64)>,
+    /// The pts of the frame the last `late` was counted for.
+    late_for: Option<u64>,
+}
+
+impl PlayStats {
+    /// A frame with `pts` reached the screen at `now`, `skipped` older ones
+    /// were dropped for it; the clock runs at `speed`.
+    pub fn presented_at(&mut self, pts: f64, now: Instant, speed: f64, skipped: usize) {
+        self.presented += 1;
+        self.skipped += skipped as u64;
+        if let Some((t, p)) = self.last {
+            let want = (pts - p) / speed.max(1e-3);
+            let got = now.saturating_duration_since(t).as_secs_f64();
+            if want.is_finite() && want > 0.0 {
+                let e = (got - want) * 1000.0;
+                self.intervals += 1;
+                self.err_sq_ms += e * e;
+                self.max_err_ms = self.max_err_ms.max(e.abs());
+            }
+        }
+        self.last = Some((now, pts));
+    }
+
+    /// The clock is at `target` while the frame at `shown` (frames `fd`
+    /// long) is still on screen: late once its successor is a whole frame
+    /// overdue. Counted once per frame on screen.
+    pub fn check_late(&mut self, shown: f64, target: f64, fd: f64) {
+        if target > shown + 2.0 * fd && self.late_for != Some(shown.to_bits()) {
+            self.late_for = Some(shown.to_bits());
+            self.late += 1;
+        }
+    }
+
+    /// A decoded frame arrived that took `decode_ms` and `convert_ms`.
+    pub fn received(&mut self, decode_ms: f32, convert_ms: f32) {
+        self.received += 1;
+        self.decode_ms += decode_ms as f64;
+        self.convert_ms += convert_ms as f64;
+    }
+
+    /// The UI thread spent `ms` uploading a frame.
+    pub fn uploaded(&mut self, ms: f64) {
+        self.uploads += 1;
+        self.upload_ms += ms;
+    }
+
+    /// Playback paused or jumped: the next frame starts a new run.
+    pub fn break_run(&mut self) {
+        self.last = None;
+    }
+
+    /// Root mean square of the frame timing errors, in ms.
+    pub fn jitter_ms(&self) -> f64 {
+        if self.intervals == 0 {
+            0.0
+        } else {
+            (self.err_sq_ms / self.intervals as f64).sqrt()
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let n = self.received.max(1) as f64;
+        format!(
+            "presented={} skipped={} late={} jitter_ms={:.2} max_err_ms={:.1} decode_ms={:.2} convert_ms={:.2} upload_ms={:.2}",
+            self.presented,
+            self.skipped,
+            self.late,
+            self.jitter_ms(),
+            self.max_err_ms,
+            self.decode_ms / n,
+            self.convert_ms / n,
+            self.upload_ms / self.uploads.max(1) as f64
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +393,49 @@ mod tests {
         c.set(1.0);
         assert_eq!(c.now(), 1.0);
         assert!(!c.running);
+    }
+
+    #[test]
+    fn frame_pick_takes_the_newest_due_frame() {
+        let fd = 1.0 / 30.0;
+        let q = [1.0, 1.0 + fd, 1.0 + 2.0 * fd];
+        // Before the first is due: keep the frame on screen.
+        assert_eq!(frames_due(q, 1.0 - fd, fd / 2.0), 0);
+        // Half a frame early is due.
+        assert_eq!(frames_due(q, 1.0 - 0.4 * fd, fd / 2.0), 1);
+        assert_eq!(frames_due(q, 1.0 + fd, fd / 2.0), 2);
+        // Far behind the clock: all are due, the older two are skipped.
+        assert_eq!(frames_due(q, 5.0, fd / 2.0), 3);
+        assert_eq!(frames_due([], 5.0, fd / 2.0), 0);
+    }
+
+    #[test]
+    fn play_stats_count_drops_lateness_and_jitter() {
+        let t0 = Instant::now();
+        let fd = 0.04;
+        let mut s = PlayStats::default();
+        s.presented_at(0.0, t0, 1.0, 0);
+        s.presented_at(fd, t0 + Duration::from_millis(40), 1.0, 0);
+        assert!(s.jitter_ms() < 1e-6);
+        // 10 ms late, then one skipped frame.
+        s.presented_at(2.0 * fd, t0 + Duration::from_millis(90), 1.0, 0);
+        s.presented_at(4.0 * fd, t0 + Duration::from_millis(170), 1.0, 1);
+        assert_eq!((s.presented, s.skipped), (4, 1));
+        assert!((s.max_err_ms - 10.0).abs() < 1e-6);
+        assert!(s.jitter_ms() > 5.0 && s.jitter_ms() < 10.0);
+        // Late once per frame on screen, only when a whole frame overdue.
+        s.check_late(4.0 * fd, 5.5 * fd, fd);
+        assert_eq!(s.late, 0);
+        s.check_late(4.0 * fd, 6.5 * fd, fd);
+        s.check_late(4.0 * fd, 7.5 * fd, fd);
+        assert_eq!(s.late, 1);
+        // A pause does not count as a slow frame; speed scales the timing.
+        s.break_run();
+        s.presented_at(10.0, t0 + Duration::from_secs(9), 2.0, 0);
+        s.presented_at(10.0 + fd, t0 + Duration::from_secs(9) + Duration::from_millis(20), 2.0, 0);
+        assert!((s.max_err_ms - 10.0).abs() < 1e-6);
+        s.received(4.0, 2.0);
+        assert!(s.text().contains("decode_ms=4.00 convert_ms=2.00"));
     }
 
     #[test]

@@ -52,6 +52,9 @@ impl VideoMode {
     pub fn take_compare_request(&mut self) -> Option<Vec<std::path::PathBuf>> {
         None
     }
+    pub fn state_text(&self) -> String {
+        "no video support in this build".into()
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, _core: &mut crate::app::Core) -> bool {
         ui.centered_and_justified(|ui| ui.label("This build of Lumen was compiled without video support."));
         !ui.input(|i| i.key_pressed(egui::Key::Escape))

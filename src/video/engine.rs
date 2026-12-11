@@ -272,6 +272,9 @@ pub struct VFrame {
     pub kind: u8,
     pub rgba: Arc<RgbaImage>,
     pub native: Option<Arc<YuvFrame>>,
+    /// Milliseconds the worker spent decoding and converting this frame.
+    pub decode_ms: f32,
+    pub convert_ms: f32,
 }
 
 pub enum Cmd {
@@ -466,6 +469,8 @@ struct Worker {
     frame_dur: f64,
     /// Bytes of the latest decoded frame (sizes the skip window).
     frame_bytes_hint: usize,
+    /// Time the latest decode took, for the next frame sent.
+    decode_ms: f32,
 }
 
 impl Worker {
@@ -527,6 +532,7 @@ impl Worker {
             skip_before: f64::NEG_INFINITY,
             frame_dur: 1.0 / fps,
             frame_bytes_hint: 0,
+            decode_ms: 0.0,
         })
     }
 
@@ -744,7 +750,9 @@ impl Worker {
     /// while seeking, whether the frame came before the cache window (such
     /// frames are not kept, so the cached run has no holes).
     fn decode_into_cache(&mut self) -> Option<(usize, bool)> {
+        let t0 = std::time::Instant::now();
         let f = self.next_frame()?;
+        self.decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let pts = self.frame_pts(&f);
         self.frame_bytes_hint = frame_bytes(&f);
         if pts < self.skip_before {
@@ -930,16 +938,19 @@ impl Worker {
     }
 
     fn to_vframe(&mut self, f: &ff::frame::Video) -> VFrame {
+        let t0 = std::time::Instant::now();
         let (ow, oh) = self.out_size;
         let rgba = self.convert_rgba(f, ow, oh).unwrap_or_else(|_| RgbaImage::new(ow.max(1), oh.max(1)));
         let native = if self.want_native { self.native_planes(f).ok().map(Arc::new) } else { None };
+        let convert_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let decode_ms = std::mem::take(&mut self.decode_ms);
         let kind = match f.kind() {
             ff::picture::Type::I | ff::picture::Type::SI => b'I',
             ff::picture::Type::P | ff::picture::Type::SP => b'P',
             ff::picture::Type::B | ff::picture::Type::BI => b'B',
             _ => b'?',
         };
-        VFrame { gen: self.gen, pts: self.frame_pts(f), kind, rgba: Arc::new(rgba), native }
+        VFrame { gen: self.gen, pts: self.frame_pts(f), kind, rgba: Arc::new(rgba), native, decode_ms, convert_ms }
     }
 
     fn convert_rgba(&mut self, f: &ff::frame::Video, w: u32, h: u32) -> Result<RgbaImage> {

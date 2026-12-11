@@ -5,6 +5,7 @@
 use super::align::{self, AlignJob, Outcome};
 use super::audio::AudioOut;
 use super::engine::{self, Cmd, Event, IndexEntry, MediaInfo, Player, VFrame};
+use super::playback::{frames_due, PlayStats};
 use super::metrics::{self, FrameMetrics};
 use super::scopes::{self, HistMode, Scope};
 use super::sync::{self, Loop, View, LETTERS, MAX_VIDEOS};
@@ -208,6 +209,8 @@ struct Source {
     start: Option<f64>,
     scope_job: Bg<ScopeKey, egui::ColorImage>,
     scope_tex: Option<egui::TextureHandle>,
+    /// Playback counters for the dev hook.
+    stats: PlayStats,
 }
 
 impl Source {
@@ -262,6 +265,7 @@ impl Source {
             start: None,
             scope_job: Bg::new(),
             scope_tex: None,
+            stats: PlayStats::default(),
         }
     }
 
@@ -357,6 +361,7 @@ impl Source {
         self.eof = false;
         self.awaiting = true;
         self.seek_started = Some(Instant::now());
+        self.stats.break_run();
         self.player.send(Cmd::Seek { t, exact, gen: self.gen });
     }
 
@@ -438,6 +443,7 @@ impl Source {
                     if f.gen != self.gen {
                         continue;
                     }
+                    self.stats.received(f.decode_ms, f.convert_ms);
                     let awaited = self.awaiting;
                     self.awaiting = false;
                     self.seek_started = None;
@@ -474,12 +480,14 @@ impl Source {
             return;
         }
         self.tex_key = key;
+        let t0 = Instant::now();
         let ci = rgba_to_color_image(&f.rgba);
         let opts = if nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
         match &mut self.tex {
             Some(t) => t.set(ci, opts),
             None => self.tex = Some(ctx.load_texture(format!("video:{}", self.path.display()), ci, opts)),
         }
+        self.stats.uploaded(t0.elapsed().as_secs_f64() * 1000.0);
     }
 
     fn display_size(&self) -> (u32, u32) {
@@ -978,6 +986,11 @@ pub struct VideoMode {
     /// Auto-align of the start points while it runs, then what it found.
     align_job: Option<AlignJob>,
     align_result: Option<AlignResult>,
+    /// While playing: the last UI frame, the longest gap between two and
+    /// how many there were (dev hook).
+    ui_last: Option<Instant>,
+    ui_max_gap_ms: f64,
+    ui_frames: u64,
 }
 
 impl VideoMode {
@@ -1034,6 +1047,9 @@ impl VideoMode {
             audio_seen: None,
             align_job: None,
             align_result: None,
+            ui_last: None,
+            ui_max_gap_ms: 0.0,
+            ui_frames: 0,
         };
         for p in paths.into_iter().take(MAX_VIDEOS) {
             vm.add_source(&p, &core.ctx);
@@ -1043,6 +1059,17 @@ impl VideoMode {
 
     /// Frames saved by "Open frames in Compare", for the app to open in
     /// image Compare (once).
+    /// Playback state and counters for the dev hook's `state`.
+    pub fn state_text(&self) -> String {
+        let list: Vec<String> = self
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}:{} pts={:.3} out={}x{} queue={} {}", letter(i), s.name(), s.pts(), s.out_size.0, s.out_size.1, s.queue.len(), s.stats.text()))
+            .collect();
+        format!("playing={} ui_frames={} ui_max_gap_ms={:.1} | {}", self.playing, self.ui_frames, self.ui_max_gap_ms, list.join(" | "))
+    }
+
     pub fn take_compare_request(&mut self) -> Option<Vec<PathBuf>> {
         self.compare_request.take()
     }
@@ -1596,8 +1623,10 @@ impl VideoMode {
     pub fn pause(&mut self) {
         self.playing = false;
         self.clock.stop();
+        self.ui_last = None;
         for s in &mut self.sources {
             s.player.send(Cmd::Pause);
+            s.stats.break_run();
         }
         if let Some(a) = self.audio_shared() {
             a.playing.store(false, Ordering::Relaxed);
@@ -1768,13 +1797,23 @@ impl VideoMode {
             }
         }
         let mut next_due: Option<f64> = None;
+        let now = Instant::now();
         for &i in &members {
             let target = self.target_of(t, i);
             let s = &mut self.sources[i];
-            let half = s.frame_dur() * 0.5;
-            while s.queue.front().map(|f| f.pts <= target + half).unwrap_or(false) {
+            let fd = s.frame_dur();
+            let half = fd * 0.5;
+            // Show the newest due frame; older due ones came too late.
+            let n = frames_due(s.queue.iter().map(|f| f.pts), target, half);
+            if n > 0 {
+                s.queue.drain(..n - 1);
                 if let Some(f) = s.queue.pop_front() {
+                    s.stats.presented_at(f.pts, now, self.speed, n - 1);
                     s.set_current(f);
+                }
+            } else if !s.eof {
+                if let Some(cur) = s.current.as_ref().map(|f| f.pts) {
+                    s.stats.check_late(cur, target, fd);
                 }
             }
             if let Some(f) = s.queue.front() {
@@ -1979,6 +2018,14 @@ impl VideoMode {
         self.poll_auto_align(core);
         // Poll decoders.
         let playing = self.playing;
+        if playing {
+            let now = Instant::now();
+            if let Some(last) = self.ui_last {
+                self.ui_max_gap_ms = self.ui_max_gap_ms.max(now.duration_since(last).as_secs_f64() * 1000.0);
+            }
+            self.ui_last = Some(now);
+            self.ui_frames += 1;
+        }
         for s in &mut self.sources {
             s.poll(playing);
         }
