@@ -8,6 +8,12 @@ shot side_by_side.png
 key ?
 wait 800
 shot help.png
+# The sheet follows the light theme.
+run ToggleTheme
+wait 600
+shot help_light.png
+run ToggleTheme
+wait 400
 key ?
 wait 500
 key W

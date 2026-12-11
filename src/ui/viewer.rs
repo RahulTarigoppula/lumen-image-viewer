@@ -1254,10 +1254,7 @@ impl Viewer {
                     // Also tells the Shift+O cycle whether this file has a gain map.
                     let gain = self.inspect_cache.gain_info(ui.ctx(), &path);
                     let label = format!("{}  {}", I::EYE, self.inspect.label());
-                    let g = painter.layout_no_wrap(label, FontId::proportional(12.0), Color32::WHITE);
-                    let r = Rect::from_min_size(view.min + Vec2::new(12.0, 46.0), g.size() + Vec2::new(16.0, 8.0));
-                    painter.rect_filled(r, CornerRadius::same(10), Color32::from_black_alpha(160));
-                    painter.galley(r.min + Vec2::new(8.0, 4.0), g, Color32::WHITE);
+                    let r = theme::osd::chip(&painter, view.min + Vec2::new(12.0, 46.0), Align2::LEFT_TOP, label, FontId::proportional(12.0));
                     if gain_view {
                         let at = Pos2::new(r.min.x, r.max.y + 8.0);
                         let id = ui.scope_id().with("viewer-gain-legend");
@@ -1770,7 +1767,7 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
             if c[3] < 255 { format!("   alpha {}", c[3]) } else { String::new() }
         );
         let painter = ui.painter().with_clip_rect(view);
-        let gal = painter.layout_no_wrap(text, FontId::monospace(11.5), Color32::WHITE);
+        let gal = painter.layout_no_wrap(text, FontId::monospace(11.5), theme::osd::TEXT);
         let size = gal.size() + Vec2::new(38.0, 10.0);
         let mut r = Rect::from_min_size(pos + Vec2::new(18.0, 18.0), size);
         if r.max.x > view.max.x - 4.0 {
@@ -1779,11 +1776,11 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
         if r.max.y > view.max.y - 4.0 {
             r = r.translate(Vec2::new(0.0, -(size.y + 36.0)));
         }
-        painter.rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(200));
+        painter.rect(r, CornerRadius::same(theme::osd::RADIUS_SMALL), theme::osd::BG_STRONG, Stroke::new(1.0, theme::osd::STROKE), egui::StrokeKind::Inside);
         let sw = Rect::from_min_size(r.min + Vec2::new(6.0, 5.0), Vec2::new(20.0, gal.size().y));
         painter.rect_filled(sw, CornerRadius::same(3), Color32::from_rgb(c[0], c[1], c[2]));
         painter.rect_stroke(sw, CornerRadius::same(3), Stroke::new(1.0, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
-        painter.galley(r.min + Vec2::new(32.0, 5.0), gal, Color32::WHITE);
+        painter.galley(r.min + Vec2::new(32.0, 5.0), gal, theme::osd::TEXT);
     }
 
     fn paint_magnifier(&mut self, ui: &mut Ui, core: &Core, dest: Rect, img: (u32, u32), view: Rect) {
@@ -2061,7 +2058,7 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
         // Wrap inside the image area: a long name at a large UI scale must not
         // run under the tool / info panel beside it.
         let wrap = (view.width() - 44.0).max(40.0);
-        let base = egui::TextFormat { font_id: FontId::proportional(12.5), color: Color32::from_white_alpha(230), ..Default::default() };
+        let base = egui::TextFormat { font_id: FontId::proportional(12.5), color: theme::osd::TEXT, ..Default::default() };
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = wrap;
         job.append(&text, 0.0, base.clone());
@@ -2085,13 +2082,16 @@ L* {:.1}  a* {:.1}  b* {:.1}   Y {:.0}{}",
         // Exposure, aperture, ISO, focal length and date on a second line.
         if let Some(e) = exif {
             job.append("\n", 0.0, base.clone());
-            job.append(&e, 0.0, egui::TextFormat { font_id: FontId::proportional(12.0), color: Color32::from_white_alpha(200), ..base.clone() });
+            job.append(&e, 0.0, egui::TextFormat { font_id: FontId::proportional(12.0), color: theme::osd::MUTED, ..base.clone() });
         }
         let galley = ui.painter().layout_job(job);
-        let r = Rect::from_min_size(view.min + Vec2::new(12.0, 12.0), galley.size() + Vec2::new(20.0, 10.0));
+        let size = Vec2::new(galley.size().x + 24.0, theme::osd::CHIP_H.max(galley.size().y + 8.0));
+        let r = Rect::from_min_size(view.min + Vec2::new(12.0, 12.0), size);
         let painter = ui.painter().with_clip_rect(view);
-        painter.rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(150));
-        painter.galley(r.min + Vec2::new(10.0, 5.0), galley, p.text);
+        // A pill while it is one line; two lines get panel corners.
+        let cr = if galley.rows.len() > 1 { CornerRadius::same(theme::osd::RADIUS_SMALL) } else { theme::osd::pill(r.height()) };
+        painter.rect_filled(r, cr, theme::osd::BG);
+        painter.galley(Pos2::new(r.min.x + 12.0, r.center().y - galley.size().y / 2.0), galley, p.text);
     }
 
     /// `shown`: an image is on screen (no zoom figure otherwise).
