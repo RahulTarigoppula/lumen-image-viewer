@@ -6,7 +6,7 @@ run ShowFlaggedOnly
 wait 1000
 shot flagged_empty.png
 # The Clear filters button under the message (middle of the grid).
-click 770 456
+click 770 444
 wait 1000
 shot cleared.png
 # "Videos only" from the funnel menu, in a folder of images.
