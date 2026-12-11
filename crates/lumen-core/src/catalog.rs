@@ -3,7 +3,7 @@
 use crate::formats;
 use crate::settings::SortKey;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -97,51 +97,168 @@ fn is_noise_in(path: &Path, profile: &Path) -> bool {
 /// List a folder: subfolders plus supported image/video files.
 pub fn list_folder(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
-    for item in std::fs::read_dir(dir)? {
-        let Ok(item) = item else { continue };
-        let path = item.path();
-        let Ok(mut meta) = item.metadata() else { continue };
-        // The link's own attributes: legacy junctions such as "Application
-        // Data" or "My Documents" are hidden+system, their targets are not.
-        #[cfg(windows)]
-        let link_attrs = {
-            use std::os::windows::fs::MetadataExt;
-            meta.file_attributes()
-        };
-        // DirEntry::metadata does not follow symlinks / junctions on Windows:
-        // ask for the target so linked folders and files still show up.
-        if meta.file_type().is_symlink() {
-            match std::fs::metadata(&path) {
-                Ok(m) => meta = m,
-                Err(_) => continue,
-            }
+    list_folder_batched(dir, show_hidden, LIST_BATCH, Duration::MAX, |b| {
+        out.extend(b);
+        true
+    })?;
+    Ok(out)
+}
+
+/// Entries per batch of [`list_folder_batched`] ...
+pub const LIST_BATCH: usize = 500;
+/// ... or what was found in this long, whichever comes first.
+pub const LIST_BATCH_TIME: Duration = Duration::from_millis(100);
+
+/// [`list_folder`] handing the entries to `batch` as they are found: every
+/// `max_len` entries or `max_time`, whichever comes first, and the rest at
+/// the end (an empty folder gives one empty batch). `batch` returns false
+/// to stop listing. A big network folder can be shown while it is listed.
+pub fn list_folder_batched(dir: &Path, show_hidden: bool, max_len: usize, max_time: Duration, mut batch: impl FnMut(Vec<Entry>) -> bool) -> std::io::Result<()> {
+    let mut out = Vec::new();
+    let mut since = Instant::now();
+    let mut keep_going = true;
+    for_each_item(dir, |item| {
+        if let Some(e) = list_entry(item, show_hidden) {
+            out.push(e);
         }
-        let is_dir = meta.is_dir();
-        if !is_dir {
-            let ext = formats::ext_of(&path);
-            if !formats::is_image_ext(&ext) && !crate::video::is_video_ext(&ext) {
-                continue;
-            }
+        if out.len() >= max_len || (!out.is_empty() && since.elapsed() >= max_time) {
+            keep_going = batch(std::mem::take(&mut out));
+            since = Instant::now();
         }
-        // Follow directory symlinks/junctions for the "is dir" test.
-        #[allow(unused_mut)]
-        let mut e = Entry::from_meta(path, &meta);
+        keep_going
+    })?;
+    if keep_going {
+        batch(out);
+    }
+    Ok(())
+}
+
+/// One item of a folder as the listing found it, before links are followed.
+struct RawItem {
+    path: PathBuf,
+    is_dir: bool,
+    /// The item's own attributes (of the link, for a link).
+    attrs: u32,
+    /// A symbolic link or junction: its target's metadata is read.
+    is_link: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
+/// An [`Entry`] for `item`, or None when the listing leaves it out.
+fn list_entry(item: RawItem, show_hidden: bool) -> Option<Entry> {
+    let RawItem { path, mut is_dir, attrs: link_attrs, is_link, mut size, mut modified, mut created } = item;
+    let mut attrs = link_attrs;
+    // Links: the target's metadata, so linked folders and files still show
+    // up. The link's own attributes stay too: legacy junctions such as
+    // "Application Data" or "My Documents" are hidden+system, their targets are not.
+    if is_link {
+        let m = std::fs::metadata(&path).ok()?;
+        is_dir = m.is_dir();
+        size = m.len();
+        modified = m.modified().ok();
+        created = m.created().ok();
         #[cfg(windows)]
         {
-            // Protected (hidden + system) items stay out even with Show hidden
-            // files, as in Explorer ($Recycle.Bin, "Application Data", ...).
             use std::os::windows::fs::MetadataExt;
-            if link_attrs & 0x6 == 0x6 || meta.file_attributes() & 0x6 == 0x6 {
-                continue;
-            }
-            e.hidden |= link_attrs & 0x2 != 0;
+            attrs = m.file_attributes();
         }
-        if e.hidden && !show_hidden {
-            continue;
-        }
-        out.push(e);
     }
-    Ok(out)
+    let ext = formats::ext_of(&path);
+    if !is_dir && !formats::is_image_ext(&ext) && !crate::video::is_video_ext(&ext) {
+        return None;
+    }
+    // Protected (hidden + system) items stay out even with Show hidden
+    // files, as in Explorer ($Recycle.Bin, "Application Data", ...).
+    if cfg!(windows) && (link_attrs & 0x6 == 0x6 || attrs & 0x6 == 0x6) {
+        return None;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string());
+    let kind = if is_dir {
+        EntryKind::Folder
+    } else if crate::video::is_video_ext(&ext) {
+        EntryKind::Video
+    } else {
+        EntryKind::Image
+    };
+    let hidden = name.starts_with('.') || (cfg!(windows) && ((attrs | link_attrs) & 0x2 != 0 || (is_dir && is_profile_noise(&path))));
+    if hidden && !show_hidden {
+        return None;
+    }
+    Some(Entry { path, name, ext, kind, size: if is_dir { 0 } else { size }, modified, created, hidden })
+}
+
+/// Call `f` for every item of `dir` (not `.` and `..`) until it returns false.
+/// On Windows with large fetches, which needs fewer round trips to a network share.
+#[cfg(windows)]
+fn for_each_item(dir: &Path, mut f: impl FnMut(RawItem) -> bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES};
+    use windows::Win32::Storage::FileSystem::{FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW};
+    let pattern = crate::decode::wic::long_path(&dir.join("*"));
+    let pattern = windows::core::HSTRING::from(pattern.as_os_str());
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = match unsafe { FindFirstFileExW(&pattern, FindExInfoBasic, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) } {
+        Ok(h) => h,
+        // Nothing at all (not even "." and ".."): an empty drive root.
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() && std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) => return Ok(()),
+        Err(e) => return Err(std::io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)),
+    };
+    let time = |t: windows::Win32::Foundation::FILETIME| {
+        let ticks = ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        // 100 ns ticks since 1601.
+        (ticks != 0).then(|| std::time::UNIX_EPOCH + Duration::from_nanos(ticks.saturating_mul(100)) - Duration::from_secs(11_644_473_600))
+    };
+    let result = loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        let name = &data.cFileName[..len];
+        if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+            let attrs = data.dwFileAttributes;
+            // Symbolic links and junctions (as std's `is_symlink`).
+            let is_link = attrs & 0x400 != 0 && matches!(data.dwReserved0, 0xA000_000C | 0xA000_0003);
+            let item = RawItem {
+                path: dir.join(std::ffi::OsString::from_wide(name)),
+                is_dir: attrs & 0x10 != 0,
+                attrs,
+                is_link,
+                size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
+                modified: time(data.ftLastWriteTime),
+                created: time(data.ftCreationTime),
+            };
+            if !f(item) {
+                break Ok(());
+            }
+        }
+        if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
+            break if e.code() == ERROR_NO_MORE_FILES.to_hresult() { Ok(()) } else { Err(std::io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)) };
+        }
+    };
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn for_each_item(dir: &Path, mut f: impl FnMut(RawItem) -> bool) -> std::io::Result<()> {
+    for item in std::fs::read_dir(dir)? {
+        let Ok(item) = item else { continue };
+        let Ok(meta) = item.metadata() else { continue };
+        let raw = RawItem {
+            path: item.path(),
+            is_dir: meta.is_dir(),
+            attrs: 0,
+            is_link: meta.file_type().is_symlink(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+        };
+        if !f(raw) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Recursively collect media files under `dir` (used by slideshow / batch "include subfolders").
@@ -406,6 +523,52 @@ mod tests {
         assert!(!is_noise_in(Path::new(r"C:\Users\pat\Pictures"), home));
         assert!(!is_noise_in(Path::new(r"D:\Work\AppData"), home));
         assert!(!is_noise_in(Path::new(r"C:\Users\pat\Pictures\AppData"), home));
+    }
+    #[test]
+    fn listing_in_batches() {
+        let d = std::env::temp_dir().join(format!("lumen-list-batches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for i in 0..23 {
+            std::fs::write(d.join(format!("img{i}.jpg")), b"x").unwrap();
+        }
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        std::fs::write(d.join(".hidden.png"), b"x").unwrap();
+        let mut batches = Vec::new();
+        list_folder_batched(&d, false, 10, Duration::MAX, |b| {
+            batches.push(b.len());
+            true
+        })
+        .unwrap();
+        // 23 images and a folder; no text file, no hidden file.
+        assert_eq!(batches, vec![10, 10, 4]);
+        let all = list_folder(&d, false).unwrap();
+        assert_eq!(all.len(), 24);
+        let img = all.iter().find(|e| e.name == "img3.jpg").unwrap();
+        assert_eq!((img.kind, img.size, img.ext.as_str()), (EntryKind::Image, 1, "jpg"));
+        assert!(img.modified.is_some_and(|m| m.elapsed().is_ok_and(|age| age.as_secs() < 3600)));
+        assert!(all.iter().any(|e| e.name == "sub" && e.is_folder()));
+        assert_eq!(list_folder(&d, true).unwrap().len(), 25);
+        // Stopping early.
+        let mut n = 0;
+        list_folder_batched(&d, false, 5, Duration::MAX, |_| {
+            n += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        // An empty folder gives one empty batch; a missing one an error.
+        let empty = d.join("sub");
+        let mut got = Vec::new();
+        list_folder_batched(&empty, false, 10, Duration::MAX, |b| {
+            got.push(b.len());
+            true
+        })
+        .unwrap();
+        assert_eq!(got, vec![0]);
+        assert!(list_folder(&d.join("missing"), false).is_err());
+        assert!(list_folder(&d.join("img1.jpg"), false).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
     fn natural_sort() {

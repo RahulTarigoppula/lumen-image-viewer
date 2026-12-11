@@ -260,12 +260,12 @@ pub fn decode_scaled(path: &Path, max_side: u32) -> Result<RgbaImage> {
 /// [`probe_dimensions`] reports it), from the same open of the file.
 pub fn decode_scaled_sized(path: &Path, max_side: u32) -> Result<(RgbaImage, (u32, u32))> {
     with_factory(|factory| unsafe {
-        let (_decoder, frame) = open_frame(factory, path)?;
+        let (decoder, frame) = open_frame(factory, path)?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h)?;
         let orientation = if needs_exif_orientation(path) { exif_orientation_from_file(path) } else { 1 };
         let size = super::oriented_size((w, h), orientation);
-        let img = match embedded_preview(&frame, (w, h), max_side)? {
+        let img = match embedded_preview(factory, path, &decoder, &frame, (w, h), max_side)? {
             Some(img) => img,
             None => scaled_rgba(factory, &frame, (w, h), max_side)?,
         };
@@ -278,10 +278,10 @@ pub fn decode_scaled_sized(path: &Path, max_side: u32) -> Result<(RgbaImage, (u3
 /// (JPEG). Ok(None) when the image would have to be decoded at full size.
 pub fn decode_scaled_cheap(path: &Path, max_side: u32) -> Result<Option<RgbaImage>> {
     with_factory(|factory| unsafe {
-        let (_decoder, frame) = open_frame(factory, path)?;
+        let (decoder, frame) = open_frame(factory, path)?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h)?;
-        let img = match embedded_preview(&frame, (w, h), max_side)? {
+        let img = match embedded_preview(factory, path, &decoder, &frame, (w, h), max_side)? {
             Some(img) => img,
             None if scales_natively(&frame, (w, h), max_side) => scaled_rgba(factory, &frame, (w, h), max_side)?,
             None => return Ok(None),
@@ -291,23 +291,104 @@ pub fn decode_scaled_cheap(path: &Path, max_side: u32) -> Result<Option<RgbaImag
     })
 }
 
-/// The frame's embedded preview (RAW files, many JPEGs) fitted into `max_side`,
-/// when it is at least that big and has the main image's aspect (some cameras pad).
-fn embedded_preview(frame: &IWICBitmapFrameDecode, (w, h): (u32, u32), max_side: u32) -> Result<Option<RgbaImage>> {
+/// True when a `tw` x `th` preview has the `w` x `h` image's aspect ratio
+/// (either way round: some previews are stored unrotated).
+pub(crate) fn same_aspect((w, h): (u32, u32), (tw, th): (u32, u32)) -> bool {
+    let a1 = w as f32 / h.max(1) as f32;
+    let a2 = tw as f32 / th.max(1) as f32;
+    (a1 - a2).abs() < 0.03 || (a1 - 1.0 / a2).abs() < 0.03
+}
+
+/// An embedded preview of the image fitted into `max_side`, when one is at
+/// least that big and has the main image's aspect (some cameras pad): the
+/// frame's thumbnail, the decoder's preview, then for camera RAW the
+/// smallest big enough JPEG among those the file's TIFF structure holds.
+fn embedded_preview(
+    factory: &IWICImagingFactory,
+    path: &Path,
+    decoder: &IWICBitmapDecoder,
+    frame: &IWICBitmapFrameDecode,
+    (w, h): (u32, u32),
+    max_side: u32,
+) -> Result<Option<RgbaImage>> {
     unsafe {
-        let Ok(thumb) = frame.GetThumbnail() else { return Ok(None) };
-        let (mut tw, mut th) = (0u32, 0u32);
-        if thumb.GetSize(&mut tw, &mut th).is_err() || tw.max(th) < max_side || tw == 0 {
-            return Ok(None);
+        for i in 0..2 {
+            let Ok(source) = (if i == 0 { frame.GetThumbnail() } else { decoder.GetPreview() }) else { continue };
+            let (mut tw, mut th) = (0u32, 0u32);
+            if source.GetSize(&mut tw, &mut th).is_err() || tw.max(th) < max_side || tw == 0 || !same_aspect((w, h), (tw, th)) {
+                continue;
+            }
+            super::check_cancel()?;
+            if let Ok(img) = fit_source(factory, &source, (tw, th), max_side) {
+                return Ok(Some(img));
+            }
         }
-        let a1 = w as f32 / h.max(1) as f32;
-        let a2 = tw as f32 / th.max(1) as f32;
-        if (a1 - a2).abs() >= 0.03 && (a1 - 1.0 / a2).abs() >= 0.03 {
-            return Ok(None);
-        }
-        let img = source_to_rgba(&thumb)?;
-        Ok(Some(crate::imaging::resize_to_fit(&img, max_side, max_side)))
     }
+    if !formats::is_raw_ext(&formats::ext_of(path)) {
+        return Ok(None);
+    }
+    let jpegs = super::rawprev::find_jpegs_in_file(path);
+    let Some(j) = super::rawprev::smallest_at_least(&jpegs, max_side, |j| same_aspect((w, h), (j.width, j.height))) else {
+        return Ok(None);
+    };
+    super::check_cancel()?;
+    let Ok(bytes) = super::rawprev::read_jpeg(path, &j) else { return Ok(None) };
+    Ok(jpeg_bytes_scaled(factory, &bytes, max_side).ok())
+}
+
+/// `source` (`tw` x `th`) scaled down to fit `max_side` before its pixels are
+/// copied, so a big preview is never converted at full size.
+fn fit_source(factory: &IWICImagingFactory, source: &IWICBitmapSource, (tw, th): (u32, u32), max_side: u32) -> Result<RgbaImage> {
+    let Some((sw, sh)) = scaled_size((tw, th), max_side) else { return source_to_rgba(source) };
+    unsafe {
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(source, sw, sh, WICBitmapInterpolationModeFant)?;
+        source_to_rgba(&scaler.cast()?)
+    }
+}
+
+/// A JPEG held in memory, decoded scaled to fit `max_side` (DCT scaling) and
+/// converted to sRGB.
+fn jpeg_bytes_scaled(factory: &IWICImagingFactory, bytes: &[u8], max_side: u32) -> Result<RgbaImage> {
+    unsafe {
+        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(bytes)).ok_or_else(|| anyhow!("Out of memory"))?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        scaled_rgba(factory, &frame, (w, h), max_side)
+    }
+}
+
+/// A camera RAW file's embedded JPEG (see [`super::rawprev`]) fitted into
+/// `max_side` and upright, without the RAW codec: for RAW files Windows has
+/// no codec for. None when the file holds no JPEG.
+pub fn raw_jpeg_scaled(path: &Path, max_side: u32) -> Result<Option<RgbaImage>> {
+    let jpegs = super::rawprev::find_jpegs_in_file(path);
+    let Some(j) = super::rawprev::smallest_at_least(&jpegs, max_side, |_| true).or_else(|| super::rawprev::largest(&jpegs)) else {
+        return Ok(None);
+    };
+    let bytes = super::rawprev::read_jpeg(path, &j)?;
+    let img = with_factory(|factory| jpeg_bytes_scaled(factory, &bytes, max_side))?;
+    Ok(Some(apply_orientation(img, exif_orientation_from_file(path))))
+}
+
+/// The preview Windows' RAW codec offers for the whole file (also for formats
+/// without a TIFF structure, such as CR3) at its own size, when it has the
+/// image's aspect ratio and its longest side is at least `min_side`.
+pub fn decoder_preview(path: &Path, min_side: u32) -> Result<Option<RgbaImage>> {
+    with_factory(|factory| unsafe {
+        let (decoder, frame) = open_frame(factory, path)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        let Ok(source) = decoder.GetPreview() else { return Ok(None) };
+        let (mut tw, mut th) = (0u32, 0u32);
+        source.GetSize(&mut tw, &mut th)?;
+        if tw.max(th) < min_side || !same_aspect((w, h), (tw, th)) {
+            return Ok(None);
+        }
+        Ok(Some(source_to_rgba(&source)?))
+    })
 }
 
 /// Size of a `w` x `h` frame scaled to fit `max_side` (None when it already fits).

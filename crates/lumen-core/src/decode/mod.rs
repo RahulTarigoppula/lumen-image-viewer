@@ -8,6 +8,8 @@ pub mod metafile;
 pub mod pcx;
 pub mod pdf;
 pub mod psd;
+pub mod rawprev;
+pub mod shellthumb;
 pub mod svg;
 pub mod wic;
 
@@ -336,7 +338,61 @@ pub fn decode_file(path: &Path, opts: DecodeOptions) -> Result<Decoded> {
 /// has, see [`has_more_pages`]); [`decode_more_pages`] decodes the others once
 /// the first is on screen.
 pub fn decode_first_page(path: &Path, opts: DecodeOptions) -> Result<Decoded> {
-    guard("image", || decode_file_inner(path, opts))
+    guard("image", || {
+        if RAW_EMBEDDED.load(Ordering::Relaxed) && formats::is_raw_ext(&formats::ext_of(path)) {
+            if let Some(d) = raw_embedded_jpeg(path, opts) {
+                return Ok(d);
+            }
+            check_cancel()?;
+        }
+        decode_file_inner(path, opts)
+    })
+}
+
+/// Viewer setting "RAW: show embedded JPEG" (see [`set_raw_embedded`]).
+static RAW_EMBEDDED: AtomicBool = AtomicBool::new(false);
+
+/// Show camera RAW files in the viewer by their embedded JPEG (what the
+/// camera showed, at once) instead of developing the raw data. Only
+/// [`decode_first_page`] (the viewer) follows it; conversions and edits
+/// always develop the raw data.
+pub fn set_raw_embedded(on: bool) {
+    RAW_EMBEDDED.store(on, Ordering::Relaxed);
+}
+
+/// Embedded JPEGs smaller than this are thumbnails, not a picture to view.
+const RAW_EMBEDDED_MIN_SIDE: u32 = 1000;
+
+/// The biggest JPEG a camera RAW file holds, decoded as its picture: the one
+/// its TIFF structure points at, else the preview of Windows' RAW codec.
+/// None when it has none of at least [`RAW_EMBEDDED_MIN_SIDE`] with the
+/// image's aspect ratio.
+fn raw_embedded_jpeg(path: &Path, opts: DecodeOptions) -> Option<Decoded> {
+    let stored = wic::stored_size(path).ok();
+    let fits = |w: u32, h: u32| w.max(h) >= RAW_EMBEDDED_MIN_SIDE && stored.is_none_or(|s| wic::same_aspect(s, (w, h)));
+    let jpegs = rawprev::find_jpegs_in_file(path);
+    let mut d = match rawprev::largest(&jpegs).filter(|j| fits(j.width, j.height)) {
+        Some(j) => {
+            let bytes = rawprev::read_jpeg(path, &j).ok()?;
+            check_cancel().ok()?;
+            decode_bytes(&bytes, "jpg", DecodeOptions { animations: false, ..opts }).ok()?
+        }
+        None => {
+            let img = wic::decoder_preview(path, RAW_EMBEDDED_MIN_SIDE).ok()??;
+            Decoded { decoder: "Windows (WIC)", ..Decoded::from_rgba(img, "") }
+        }
+    };
+    // The JPEG is stored as the sensor saw it; the RAW file's EXIF says how to turn it.
+    if d.orientation == 1 {
+        let o = exif_orientation_from_file(path);
+        if o != 1 {
+            d.image = Arc::new(apply_orientation(Arc::unwrap_or_clone(d.image), o));
+            d.orientation = o;
+        }
+    }
+    d.format = format!("{} (embedded JPEG)", formats::ext_of(path).to_uppercase());
+    d.frame_count = 1;
+    Some(d)
 }
 
 /// True for a multi-page TIFF from [`decode_first_page`] whose other pages
@@ -831,6 +887,12 @@ fn oriented_size((w, h): (u32, u32), orientation: u8) -> (u32, u32) {
 fn decode_thumbnail_inner(path: &Path, max_side: u32, want_size: bool) -> Result<(RgbaImage, Option<(u32, u32)>)> {
     let ext = formats::ext_of(path);
     let probed = |img: RgbaImage| (img, if want_size { probe_dimensions(path) } else { None });
+    // HEIF, RAW and video: Explorer's thumbnail cache first (a miss costs little).
+    if shellthumb::worth_trying(&ext) {
+        if let Some(img) = shellthumb::cached(path, max_side) {
+            return Ok(probed(img));
+        }
+    }
     if crate::video::is_video_ext(&ext) {
         return crate::video::thumbnail(path, max_side).map(probed);
     }
@@ -846,6 +908,12 @@ fn decode_thumbnail_inner(path: &Path, max_side: u32, want_size: bool) -> Result
     if formats::is_jpeg_ext(&ext) || formats::WIC_EXTS.contains(&ext.as_str()) || ext == "tif" || ext == "tiff" {
         if let Ok((img, size)) = wic::decode_scaled_sized(path, max_side) {
             return Ok((img, Some(size)));
+        }
+    }
+    // A RAW file Windows has no codec for: its embedded JPEG.
+    if formats::is_raw_ext(&ext) {
+        if let Ok(Some(img)) = wic::raw_jpeg_scaled(path, max_side) {
+            return Ok((img, None));
         }
     }
     // A full decode: big images take turns (several threads make thumbnails).
@@ -1184,6 +1252,34 @@ mod tests {
         let png = d.join("a.png");
         std::fs::write(&png, png_bytes(DynamicImage::ImageRgb8(image::RgbImage::new(512, 256)))).unwrap();
         assert!(decode_preview(&png, 64).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn raw_embedded_jpeg_for_thumbnails_and_the_viewer() {
+        let d = tmpdir("rawjpeg");
+        let raw = d.join("camera.nef");
+        std::fs::write(&raw, rawprev::tiff_with_jpeg(&jpeg_bytes(1200, 800))).unwrap();
+        // No RAW codec can develop this file: the thumbnail is its JPEG.
+        let t = decode_thumbnail(&raw, 300).expect("thumbnail from the embedded JPEG");
+        assert_eq!(t.width().max(t.height()), 300, "{:?}", t.dimensions());
+        assert_eq!(t.dimensions(), (300, 200));
+        // The viewer shows it when asked to.
+        set_raw_embedded(true);
+        let shown = decode_first_page(&raw, DecodeOptions::default());
+        set_raw_embedded(false);
+        let shown = shown.expect("embedded JPEG");
+        assert_eq!((shown.width(), shown.height()), (1200, 800));
+        assert!(shown.format.contains("embedded JPEG"), "{}", shown.format);
+        // A JPEG too small to view stays a thumbnail only.
+        let small = d.join("small.nef");
+        std::fs::write(&small, rawprev::tiff_with_jpeg(&jpeg_bytes(320, 200))).unwrap();
+        set_raw_embedded(true);
+        let r = decode_first_page(&small, DecodeOptions::default());
+        set_raw_embedded(false);
+        if let Ok(d) = r {
+            assert!(!d.format.contains("embedded JPEG"), "{}", d.format);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
