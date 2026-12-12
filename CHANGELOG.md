@@ -1,9 +1,10 @@
 # Changelog
 
-## 2.3.0 (in progress on dev/v2.3, not released)
+## 2.3.0 (12 December 2026)
 
-A review from three angles (speed, looks, ease of use) with 43 GitHub issues (#12 to #54, milestone v2.3), fixed on
-their own branches and merged here. `main` and the 2.2.0 release are unchanged.
+A review from three angles (speed, looks, ease of use): faster stepping, thumbnails, big and network folders, RAW
+files and side-by-side video; smoother motion and clearer screens; keys that do the same thing everywhere and a
+Compare that keeps your setup.
 
 ### Speed
 - Stepping to the next or previous image is sharp on its first frame: Lumen gets the next picture ready on the

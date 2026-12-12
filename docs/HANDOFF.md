@@ -1,17 +1,18 @@
 # Lumen handoff
 
-State on 28 November 2026: version 2.2.0, `main` and `dev/v1.4` at the same commit, every CI job green, releases
-built by `.github/workflows/build.yml` (Lumen.exe, Lumen-portable.zip, Lumen-Setup.exe, SHA256SUMS.txt).
+State on 12 December 2026: version 2.3.0, `main` and `dev/v2.3` at the same commit, every CI job green, releases
+built by `.github/workflows/build.yml` (Lumen.exe, Lumen-portable.zip, Lumen-Setup.exe, SHA256SUMS.txt) when a
+`v*` tag is pushed.
 
-## 2.3.0 in progress (branch `dev/v2.3`, not released)
+## 2.3.0 in short
 
-State on 12 December 2026: `main` is still 2.2.0 (34e93d4, tag v2.2.0). A review from three angles (speed, looks,
+A review from three angles (speed, looks,
 ease of use) is filed as GitHub issues #12 to #54 (labels speed / visuals / usability, milestone v2.3). Each group
 of fixes was made on its own `dev/<area>` branch (speed-thumbs, speed-folders, speed-viewer, speed-io, speed-video,
 ux-keys, ux-compare, ux-workbench, look-overlays, look-motion, look-browser), went green in CI on its own and was
-merged into `dev/v2.3`, which is green as a whole. The version is 2.3.0 and CHANGELOG.md has the 2.3.0 section.
-
-To release: merge `dev/v2.3` into `main`, date the CHANGELOG heading, tag `v2.3.0` (the tag publishes the release).
+merged into `dev/v2.3`, which went green as a whole, had an independent code review (four fixes: Compare always
+develops RAW data, tag undo waits for the tags to load, a folder typed in other capitals is a refresh, viewer
+pre-warm follows the sharp pixels setting), and was merged into `main`. Details in CHANGELOG.md.
 
 Still open from the review: #19 (camera columns and filters in Details), #20 (address bar recents and completion),
 #23 (filter chips). Video playback could still go further with hardware decode (the vcpkg FFmpeg has no hwaccel)
