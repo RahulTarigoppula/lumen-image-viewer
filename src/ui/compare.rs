@@ -1210,6 +1210,7 @@ impl Compare {
 
     fn rate(&mut self, core: &mut Core, i: usize, r: u8) {
         let Some(pane) = self.panes.get(i) else { return };
+        core.tags.settle();
         let before = vec![(pane.path.clone(), core.tags.get(&pane.path))];
         core.tags.update(&pane.path, |t| t.rating = r);
         let msg = if r == 0 { format!("{}: rating cleared", LETTERS[i]) } else { format!("{}: {} star{}", LETTERS[i], r, if r == 1 { "" } else { "s" }) };
@@ -1218,6 +1219,7 @@ impl Compare {
 
     fn toggle_flag(&mut self, core: &mut Core, i: usize) {
         let Some(pane) = self.panes.get(i) else { return };
+        core.tags.settle();
         let before = vec![(pane.path.clone(), core.tags.get(&pane.path))];
         core.tags.update(&pane.path, |t| t.flagged = !t.flagged);
         let on = core.tags.get(&pane.path).flagged;
@@ -1228,6 +1230,7 @@ impl Compare {
         if keep >= self.panes.len() || self.panes.len() < 2 {
             return;
         }
+        core.tags.settle();
         let tags: Vec<crate::tags::Tag> = self.panes.iter().map(|p| core.tags.get(&p.path)).collect();
         let before: Vec<(PathBuf, crate::tags::Tag)> = self.panes.iter().map(|p| p.path.clone()).zip(tags.iter().copied()).collect();
         for (pane, t) in self.panes.iter().zip(keep_reject(&tags, keep)) {
@@ -1500,6 +1503,10 @@ impl Compare {
         for pane in &mut self.panes {
             if pane.gpu.is_none() && pane.error.is_none() {
                 match core.loader.state(&pane.path) {
+                    Some(LoadState::Ready(r)) if crate::decode::is_embedded_jpeg(&r.decoded) => {
+                        // The viewer's embedded-JPEG stand-in: Compare measures the raw data.
+                        core.loader.request_developed(&pane.path, 0, Some(side));
+                    }
                     Some(LoadState::Ready(_)) => {
                         if let Some(img) = core.loader.get_ready(&pane.path) {
                             pane.gpu = Some(GpuImage::new(&core.ctx, &format!("cmp:{}", pane.path.display()), img.pyramid.clone()));
@@ -1518,9 +1525,9 @@ impl Compare {
                                 pane.preview = Some(GpuImage::new(&core.ctx, &format!("cmp-preview:{}", pane.path.display()), vec![std::sync::Arc::new(rgba)]));
                             }
                         }
-                        core.loader.request(&pane.path, 0, Some(side));
+                        core.loader.request_developed(&pane.path, 0, Some(side));
                     }
-                    _ => core.loader.request(&pane.path, 0, Some(side)),
+                    _ => core.loader.request_developed(&pane.path, 0, Some(side)),
                 }
             }
             if self.show_hist && pane.hist.is_none() && pane.hist_rx.is_none() {
@@ -1546,7 +1553,7 @@ impl Compare {
         let next: Vec<PathBuf> = self.preload.iter().filter(|p| !self.paths.contains(p)).cloned().collect();
         if self.panes.iter().all(|p| p.settled()) {
             for p in &next {
-                core.loader.request(p, 8, None);
+                core.loader.request_developed(p, 8, None);
             }
         }
         keep.extend(next);

@@ -106,8 +106,9 @@ impl TagStore {
     }
 
     /// Wait for the file being read in the background (before a change, so
-    /// the change is made to the stored tags and they are not saved over).
-    fn settle(&mut self) {
+    /// the change is made to the stored tags and they are not saved over;
+    /// also before reading the tags a change will be undone to).
+    pub fn settle(&mut self) {
         if let Some(t) = self.loading.wait() {
             self.tags = t.tags;
         }

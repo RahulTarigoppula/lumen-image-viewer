@@ -46,6 +46,9 @@ struct Job {
     path: PathBuf,
     priority: u32, // lower = more urgent
     preview_side: Option<u32>,
+    /// Develop a RAW file's raw data even when the viewer shows RAW files by
+    /// their embedded JPEG (Compare measures the real pixels).
+    develop_raw: bool,
     /// Generation of the cache entry this job fills; results for an older
     /// generation (the entry was invalidated while decoding) are dropped.
     generation: u64,
@@ -154,6 +157,21 @@ impl Loader {
 
     /// Request `path`. `priority` 0 = the image on screen.
     pub fn request(&mut self, path: &Path, priority: u32, preview_side: Option<u32>) {
+        self.request_with(path, priority, preview_side, false);
+    }
+
+    /// [`Loader::request`] for Compare: a RAW file is always developed from
+    /// its raw data, never shown by its embedded JPEG (one the viewer cached
+    /// that way is decoded again).
+    pub fn request_developed(&mut self, path: &Path, priority: u32, preview_side: Option<u32>) {
+        let embedded = matches!(self.entries.get(path), Some(Entry { state: LoadState::Ready(i), .. }) if decode::is_embedded_jpeg(&i.decoded));
+        if embedded {
+            self.invalidate(path);
+        }
+        self.request_with(path, priority, preview_side, true);
+    }
+
+    fn request_with(&mut self, path: &Path, priority: u32, preview_side: Option<u32>, develop_raw: bool) {
         if let Some(e) = self.entries.get_mut(path) {
             // Already loading/loaded/failed (use `invalidate` to retry); bump priority if queued.
             // Called every frame for the image on screen, so only touch the queue lock
@@ -177,7 +195,7 @@ impl Loader {
         let (cancel, live) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(priority)));
         self.entries.insert(path.to_path_buf(), Entry { state: LoadState::Loading, touched: Instant::now(), generation, priority, cancel: cancel.clone(), live: live.clone(), pages_pending: false });
         let mut q = self.queue.jobs.lock();
-        q.jobs.push(Job { path: path.to_path_buf(), priority, preview_side, generation, cancel, live });
+        q.jobs.push(Job { path: path.to_path_buf(), priority, preview_side, develop_raw, generation, cancel, live });
         self.queue.cv.notify_one();
     }
 
@@ -450,7 +468,13 @@ fn run_job(job: Job, opts: &Mutex<DecodeOptions>, tx: &Sender<Msg>, ctx: &egui::
     }
     let o = *opts.lock();
     // A multi-page TIFF: its first page now, the others below.
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode::with_cancel(&job.cancel, || decode::decode_first_page(&job.path, o))));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode::with_cancel(&job.cancel, || {
+        if job.develop_raw {
+            decode::decode_first_page_with(&job.path, o, false)
+        } else {
+            decode::decode_first_page(&job.path, o)
+        }
+    })));
     if !wanted() {
         return None;
     }

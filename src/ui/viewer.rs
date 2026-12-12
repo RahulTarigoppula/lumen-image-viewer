@@ -1640,7 +1640,7 @@ impl Viewer {
             };
             let min = view.center() - center * zoom / ppp;
             let dest = Rect::from_min_size(min, Vec2::new(w, h) * zoom / ppp);
-            let nearest = !core.settings.smooth_zoom_in && zoom >= 2.0;
+            let nearest = core.settings.sharp_pixels().applies(false) && zoom >= 1.0;
             let hidden = ui.painter().with_clip_rect(Rect::NOTHING);
             let s = &mut self.gpu_spare[at];
             let pending = s.img.paint(ui.ctx(), &hidden, dest, view, zoom, nearest, Color32::TRANSPARENT);

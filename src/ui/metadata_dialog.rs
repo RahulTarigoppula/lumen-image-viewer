@@ -367,6 +367,7 @@ impl MetadataDialog {
             if ui.add_enabled(tagged > 0, egui::Button::new("Export sidecars")).on_hover_text("Write a .xmp file with the rating, label and flag next to each file").clicked() {
                 // Untagged files are left alone: writing Rating=0 / Label=""
                 // would wipe ratings another program stored in the sidecar.
+                core.tags.settle();
                 let tags: Vec<(PathBuf, crate::tags::Tag)> = self.paths.iter().map(|path| (path.clone(), core.tags.get(path))).filter(|(_, t)| !t.is_empty()).collect();
                 let paths: Vec<PathBuf> = tags.iter().map(|t| t.0.clone()).collect();
                 let ctx = ui.ctx().clone();

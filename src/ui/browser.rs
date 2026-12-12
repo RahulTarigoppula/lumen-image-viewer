@@ -262,10 +262,12 @@ impl Browser {
 
     /// Start listing `folder` in the background.
     pub fn load(&mut self, folder: PathBuf, ctx: &egui::Context, show_hidden: bool) {
-        self.live_listing = folder != self.folder || self.entries.is_empty();
+        // The same folder typed with other capitals ("c:\photos" for "C:\Photos") is a refresh.
+        let same = crate::fileops::same_path(&folder, &self.folder);
+        self.live_listing = !same || self.entries.is_empty();
         self.listing_shown = false;
         self.partial.clear();
-        if folder != self.folder {
+        if !same {
             self.project = None;
             widgets::clear_keyboard_focus(ctx);
             self.selected.clear();

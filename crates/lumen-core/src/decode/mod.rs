@@ -338,8 +338,15 @@ pub fn decode_file(path: &Path, opts: DecodeOptions) -> Result<Decoded> {
 /// has, see [`has_more_pages`]); [`decode_more_pages`] decodes the others once
 /// the first is on screen.
 pub fn decode_first_page(path: &Path, opts: DecodeOptions) -> Result<Decoded> {
+    decode_first_page_with(path, opts, RAW_EMBEDDED.load(Ordering::Relaxed))
+}
+
+/// [`decode_first_page`] with the "RAW: show embedded JPEG" choice given:
+/// Compare and the Workbench always develop the raw data (`raw_embedded`
+/// false), whatever the viewer setting.
+pub fn decode_first_page_with(path: &Path, opts: DecodeOptions, raw_embedded: bool) -> Result<Decoded> {
     guard("image", || {
-        if RAW_EMBEDDED.load(Ordering::Relaxed) && formats::is_raw_ext(&formats::ext_of(path)) {
+        if raw_embedded && formats::is_raw_ext(&formats::ext_of(path)) {
             if let Some(d) = raw_embedded_jpeg(path, opts) {
                 return Ok(d);
             }
@@ -349,13 +356,21 @@ pub fn decode_first_page(path: &Path, opts: DecodeOptions) -> Result<Decoded> {
     })
 }
 
+/// End of [`Decoded::format`] for a RAW file shown by its embedded JPEG.
+pub const EMBEDDED_JPEG_SUFFIX: &str = "(embedded JPEG)";
+
+/// A RAW file decoded from its embedded JPEG, not developed from the raw data.
+pub fn is_embedded_jpeg(d: &Decoded) -> bool {
+    d.format.ends_with(EMBEDDED_JPEG_SUFFIX)
+}
+
 /// Viewer setting "RAW: show embedded JPEG" (see [`set_raw_embedded`]).
 static RAW_EMBEDDED: AtomicBool = AtomicBool::new(false);
 
 /// Show camera RAW files in the viewer by their embedded JPEG (what the
 /// camera showed, at once) instead of developing the raw data. Only
-/// [`decode_first_page`] (the viewer) follows it; conversions and edits
-/// always develop the raw data.
+/// [`decode_first_page`] (the viewer) follows it; Compare, conversions and
+/// edits always develop the raw data.
 pub fn set_raw_embedded(on: bool) {
     RAW_EMBEDDED.store(on, Ordering::Relaxed);
 }
@@ -390,7 +405,7 @@ fn raw_embedded_jpeg(path: &Path, opts: DecodeOptions) -> Option<Decoded> {
             d.orientation = o;
         }
     }
-    d.format = format!("{} (embedded JPEG)", formats::ext_of(path).to_uppercase());
+    d.format = format!("{} {EMBEDDED_JPEG_SUFFIX}", formats::ext_of(path).to_uppercase());
     d.frame_count = 1;
     Some(d)
 }

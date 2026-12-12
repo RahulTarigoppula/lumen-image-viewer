@@ -1314,6 +1314,7 @@ impl App {
             }
             ToggleFlag => {
                 let t = self.media_targets();
+                self.core.tags.settle();
                 let all_flagged = t.iter().all(|p| self.core.tags.get(p).flagged);
                 self.change_tags(&t, cmd, !all_flagged, |tag| tag.flagged = !all_flagged);
                 self.schedule_advance();
@@ -2023,6 +2024,7 @@ impl App {
         }
         // For undo: when they went, their tags and their places in the viewer.
         let at = std::time::SystemTime::now();
+        self.core.tags.settle();
         let kept: Vec<DeletedItem> = files.iter().map(|f| DeletedItem { path: f.clone(), tag: self.core.tags.get(f), viewer_at: self.viewer.list.iter().position(|p| p == f) }).collect();
         match fileops::recycle(&files) {
             Ok(outcome) => {
@@ -2464,6 +2466,7 @@ impl App {
         if files.is_empty() {
             return;
         }
+        self.core.tags.settle();
         let before: Vec<(PathBuf, crate::tags::Tag)> = files.iter().map(|p| (p.clone(), self.core.tags.get(p))).collect();
         for p in files {
             self.core.tags.update(p, &f);
@@ -2554,7 +2557,7 @@ impl App {
             self.core.settings.first_run_done = true;
             if devices {
                 let s = &mut self.core.settings;
-                s.smooth_zoom_in = false;
+                s.set_sharp_pixels(crate::settings::SharpPixels::Everywhere);
                 s.remember_viewer_panels = true;
                 s.viewer_panels = Some(crate::settings::ViewerPanels { info: true, filmstrip: false, histogram: true });
                 (self.viewer.show_info, self.viewer.show_histogram) = (true, true);
